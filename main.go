@@ -387,12 +387,14 @@ func launchArgv(harness, approvals, brief string) ([]string, error) {
 		}
 		return append(a, brief), nil
 	case "opencode":
-		// UNVERIFIED: opencode was not on PATH when this was wired. Interactive
-		// launch seeded with the brief; opencode gates tools via its config
-		// (opencode.json `permission`), not a launch flag, so "auto" has no flag
-		// to add here yet. Verify the invocation + an unattended-permission path
-		// once opencode is installed.
-		return []string{"opencode", brief}, nil
+		// Verified against opencode 1.19.6. Needs provider creds (`opencode auth`)
+		// configured to actually run. auto: the non-interactive agent loop with
+		// --auto (auto-approve permissions). manual: the TUI seeded with --prompt,
+		// where you approve in-pane.
+		if approvals == "auto" {
+			return []string{"opencode", "run", "--auto", brief}, nil
+		}
+		return []string{"opencode", "--prompt", brief}, nil
 	case "sh":
 		return []string{"bash"}, nil
 	default:

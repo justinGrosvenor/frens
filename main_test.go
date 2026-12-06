@@ -74,7 +74,8 @@ func TestLaunchArgv(t *testing.T) {
 		{"cc", "manual", []string{"claude", "BRIEF"}, false},
 		{"codex", "auto", []string{"codex", "--ask-for-approval", "never", "--sandbox", "workspace-write", "BRIEF"}, false},
 		{"codex", "manual", []string{"codex", "BRIEF"}, false},
-		{"opencode", "auto", []string{"opencode", "BRIEF"}, false},
+		{"opencode", "auto", []string{"opencode", "run", "--auto", "BRIEF"}, false},
+		{"opencode", "manual", []string{"opencode", "--prompt", "BRIEF"}, false},
 		{"sh", "auto", []string{"bash"}, false},
 		{"nope", "auto", nil, true},
 	} {
