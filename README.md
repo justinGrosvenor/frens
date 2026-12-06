@@ -36,6 +36,7 @@ frens fork left|right|up|down [prompt]
 frens init "ship the import pipeline"            # opens a team tab (Channel + hub panes)
 frens add parser  --harness cc    --brief "..."  # spawn a teammate pane, briefed on its slice
 frens add writer  --harness codex --brief "..."
+#   --harness cc|codex|opencode|sh    --approvals auto (default, non-blocking) | manual
 frens say parser  "the schema moved to v3"       # message a teammate (or: all | lead)
 frens log                                        # the shared channel
 frens roster                                     # who's who + their panes

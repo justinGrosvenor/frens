@@ -63,3 +63,34 @@ func TestForkDirs(t *testing.T) {
 		}
 	}
 }
+
+func TestLaunchArgv(t *testing.T) {
+	for _, tc := range []struct {
+		harness, approvals string
+		want               []string
+		wantErr            bool
+	}{
+		{"claude", "auto", []string{"claude", "--permission-mode", "bypassPermissions", "BRIEF"}, false},
+		{"cc", "manual", []string{"claude", "BRIEF"}, false},
+		{"codex", "auto", []string{"codex", "--ask-for-approval", "never", "--sandbox", "workspace-write", "BRIEF"}, false},
+		{"codex", "manual", []string{"codex", "BRIEF"}, false},
+		{"opencode", "auto", []string{"opencode", "BRIEF"}, false},
+		{"sh", "auto", []string{"bash"}, false},
+		{"nope", "auto", nil, true},
+	} {
+		got, err := launchArgv(tc.harness, tc.approvals, "BRIEF")
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("launchArgv(%q): expected error", tc.harness)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("launchArgv(%q): unexpected error %v", tc.harness, err)
+			continue
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("launchArgv(%q,%q) = %v, want %v", tc.harness, tc.approvals, got, tc.want)
+		}
+	}
+}

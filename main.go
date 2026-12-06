@@ -368,6 +368,38 @@ func cmdInit(args []string) {
 
 // ---- add -------------------------------------------------------------------
 
+// launchArgv builds the command that starts a fren of the given harness, seeded
+// with its opening brief. approvals "auto" launches the agent non-blocking — no
+// human approval prompts, since a fren works unattended in a known cwd; "manual"
+// leaves the harness's normal in-pane prompts.
+func launchArgv(harness, approvals, brief string) ([]string, error) {
+	switch harness {
+	case "cc", "claude":
+		a := []string{"claude"}
+		if approvals == "auto" {
+			a = append(a, "--permission-mode", "bypassPermissions")
+		}
+		return append(a, brief), nil
+	case "codex":
+		a := []string{"codex"}
+		if approvals == "auto" {
+			a = append(a, "--ask-for-approval", "never", "--sandbox", "workspace-write")
+		}
+		return append(a, brief), nil
+	case "opencode":
+		// UNVERIFIED: opencode was not on PATH when this was wired. Interactive
+		// launch seeded with the brief; opencode gates tools via its config
+		// (opencode.json `permission`), not a launch flag, so "auto" has no flag
+		// to add here yet. Verify the invocation + an unattended-permission path
+		// once opencode is installed.
+		return []string{"opencode", brief}, nil
+	case "sh":
+		return []string{"bash"}, nil
+	default:
+		return nil, fmt.Errorf("unknown harness %q (cc|claude|codex|opencode|sh)", harness)
+	}
+}
+
 func briefing(r Run, role, slice string) string {
 	return fmt.Sprintf(`You are "%s", one agent on a "frens" team led by another agent (the PM).
 Shared goal: %s
@@ -402,6 +434,16 @@ func cmdAdd(args []string) {
 	if harness == "" {
 		harness = "cc"
 	}
+	approvals := fl["approvals"]
+	if approvals == "" {
+		approvals = "auto"
+	}
+	if approvals != "auto" && approvals != "manual" {
+		if approvals == "pm" {
+			die("--approvals pm is not built yet; use auto or manual")
+		}
+		die("unknown --approvals %q (auto|manual)", approvals)
+	}
 	slice := fl["brief"]
 	if slice == "" {
 		slice = "(no slice specified; coordinate with the PM over the channel)"
@@ -424,16 +466,9 @@ func cmdAdd(args []string) {
 		dir = fl["split"]
 	}
 
-	var launch []string
-	switch harness {
-	case "cc", "claude":
-		launch = []string{"claude", briefing(r, role, slice)}
-	case "codex":
-		launch = []string{"codex", briefing(r, role, slice)}
-	case "sh":
-		launch = []string{"bash"}
-	default:
-		die("unknown harness %q (cc|codex|sh)", harness)
+	launch, err := launchArgv(harness, approvals, briefing(r, role, slice))
+	if err != nil {
+		die("%v", err)
 	}
 
 	sa := []string{"split", "-b", anchor, "--split=" + dir, "--ratio", ratio, "-c", cwd,
@@ -449,7 +484,7 @@ func cmdAdd(args []string) {
 	saveRun(r)
 
 	push(r.HubBlock, fmt.Sprintf("join %s %s %s %s", role, harness, block, b64(slice)))
-	fmt.Printf("added %s (%s) in pane %s\n", role, harness, block)
+	fmt.Printf("added %s (%s, approvals=%s) in pane %s\n", role, harness, approvals, block)
 }
 
 // ---- say / done ------------------------------------------------------------
