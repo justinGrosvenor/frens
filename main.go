@@ -1,0 +1,682 @@
+// frens — launch and coordinate a team of live agent panes in Rex.
+//
+// The launching session is the PM: it decomposes a goal, spawns teammates
+// (each a real, user-visible agent pane), and coordinates them over a shared
+// channel. Unlike headless subagents, every fren is a pane you can click into.
+//
+// Coms are push-based and harness-agnostic: a client never writes shared state
+// directly. It pushes a framed line into the hub's intake pane with `rex send`
+// (which Rex routes to any pane on any tailnet host), and a single-writer hub
+// drain folds it into state and delivers to targets. Only *launching* an agent
+// with an opening briefing is harness-specific (see the harness switch in add).
+//
+// Subcommands:
+//   fork <left|right|up|down> [prompt]   fork THIS session into a new pane
+//   init "<goal>" [--name N] [--cwd D]   open a team tab (Channel + hub panes)
+//   add <role> [--harness cc|codex|sh] [--brief T] [--cwd D] [--split dir] [--ratio N] [--run ID]
+//   say <role|all|lead> "<msg>" [--from W] [--run ID]
+//   done "<summary>" [--run ID]
+//   log [--tail N] [--run ID]
+//   roster [--run ID]
+//   end [--run ID]
+//   runs
+//   hub-drain --run ID                   (internal: the single-writer coordinator)
+package main
+
+import (
+	"bufio"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// ---- small helpers ---------------------------------------------------------
+
+func die(format string, a ...any) {
+	fmt.Fprintf(os.Stderr, "frens: "+format+"\n", a...)
+	os.Exit(1)
+}
+
+func home() string {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		die("no home dir: %v", err)
+	}
+	return h
+}
+
+func root() string      { return filepath.Join(home(), ".frens") }
+func runDir(id string) string { return filepath.Join(root(), id) }
+func currentPath() string     { return filepath.Join(root(), "current") }
+
+// rexOut runs `rex args...`, returning stdout. Dies on failure.
+func rexOut(args ...string) string {
+	cmd := exec.Command("rex", args...)
+	var out, errb strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errb.String())
+		if msg == "" {
+			msg = strings.TrimSpace(out.String())
+		}
+		die("rex %s failed: %s", strings.Join(args, " "), msg)
+	}
+	return out.String()
+}
+
+type splitOut struct {
+	BlockIDs []string `json:"block_ids"`
+	WindowID string   `json:"window_id"`
+}
+
+func rexSplitJSON(args ...string) splitOut {
+	var o splitOut
+	if err := json.Unmarshal([]byte(rexOut(args...)), &o); err != nil {
+		die("parsing rex json: %v", err)
+	}
+	return o
+}
+
+func b64(s string) string  { return base64.StdEncoding.EncodeToString([]byte(s)) }
+func unb64(s string) string {
+	b, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func env(k string) string { return os.Getenv(k) }
+
+// parse splits args into positionals and --key value flags. Names in bools are
+// treated as valueless (set to "true").
+func parse(args []string, bools ...string) ([]string, map[string]string) {
+	bset := map[string]bool{}
+	for _, b := range bools {
+		bset[b] = true
+	}
+	var pos []string
+	fl := map[string]string{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "--") {
+			k := a[2:]
+			if bset[k] {
+				fl[k] = "true"
+				continue
+			}
+			if i+1 < len(args) {
+				fl[k] = args[i+1]
+				i++
+			} else {
+				fl[k] = ""
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return pos, fl
+}
+
+// ---- run state -------------------------------------------------------------
+
+type Run struct {
+	Run          string `json:"run"`
+	Goal         string `json:"goal"`
+	Cwd          string `json:"cwd"`
+	Window       string `json:"window"`
+	ChannelBlock string `json:"channel_block"`
+	HubBlock     string `json:"hub_block"`
+	LeadBlock    string `json:"lead_block"`
+	LastBlock    string `json:"last_block"`
+}
+
+type Member struct {
+	Role    string `json:"role"`
+	Harness string `json:"harness"`
+	Block   string `json:"block"`
+	Status  string `json:"status"`
+	Slice   string `json:"slice"`
+}
+
+func resolveRunID(flag string) string {
+	if flag != "" {
+		return flag
+	}
+	if v := env("FRENS_RUN"); v != "" {
+		return v
+	}
+	if b, err := os.ReadFile(currentPath()); err == nil {
+		return strings.TrimSpace(string(b))
+	}
+	die("no run specified and no current run (run `frens init` first, or pass --run)")
+	return ""
+}
+
+func loadRun(flag string) Run {
+	id := resolveRunID(flag)
+	b, err := os.ReadFile(filepath.Join(runDir(id), "run.json"))
+	if err != nil {
+		die("unknown run %q: %v", id, err)
+	}
+	var r Run
+	if err := json.Unmarshal(b, &r); err != nil {
+		die("corrupt run.json for %q: %v", id, err)
+	}
+	return r
+}
+
+func saveRun(r Run) {
+	b, _ := json.MarshalIndent(r, "", "  ")
+	if err := os.WriteFile(filepath.Join(runDir(r.Run), "run.json"), b, 0o644); err != nil {
+		die("writing run.json: %v", err)
+	}
+}
+
+func rosterPath(r Run) string  { return filepath.Join(runDir(r.Run), "roster.json") }
+func channelPath(r Run) string { return filepath.Join(runDir(r.Run), "channel.log") }
+
+func loadRoster(r Run) []Member {
+	b, err := os.ReadFile(rosterPath(r))
+	if err != nil {
+		return nil
+	}
+	var m []Member
+	_ = json.Unmarshal(b, &m)
+	return m
+}
+
+func saveRoster(r Run, m []Member) {
+	b, _ := json.MarshalIndent(m, "", "  ")
+	_ = os.WriteFile(rosterPath(r), b, 0o644)
+}
+
+func channelAppend(r Run, line string) {
+	f, err := os.OpenFile(channelPath(r), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "[%s] %s\n", time.Now().Format("15:04:05"), line)
+}
+
+func inboxAppend(r Run, role, from, msg string) {
+	p := filepath.Join(runDir(r.Run), "inbox", role+".log")
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "[%s] %s: %s\n", time.Now().Format("15:04:05"), from, msg)
+}
+
+// ---- transport: push a framed line into the hub intake pane ----------------
+
+func push(hubBlock, line string) {
+	rexOut("send", "-b", hubBlock, line)
+	rexOut("send-key", "-b", hubBlock, "enter")
+}
+
+// deliver types a message into a fren's own pane (its next turn).
+func deliver(block, from, msg string) {
+	rexOut("send", "-b", block, fmt.Sprintf("[frens %s → you] %s", from, oneline(msg)))
+	rexOut("send-key", "-b", block, "enter")
+}
+
+func oneline(s string) string {
+	return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ⏎ "))
+}
+
+func mustToken(name, v string) {
+	if v == "" || strings.ContainsAny(v, " \t\n") {
+		die("%s must be a single word with no spaces (got %q)", name, v)
+	}
+}
+
+// ---- fork ------------------------------------------------------------------
+
+var forkDirs = map[string]string{
+	"l": "left", "r": "right", "u": "above", "d": "below",
+	"left": "left", "right": "right", "up": "above", "down": "below",
+}
+
+func cmdFork(args []string) {
+	pos, _ := parse(args)
+	if len(pos) == 0 {
+		die("usage: frens fork <left|right|up|down> [prompt...]")
+	}
+	placement, ok := forkDirs[strings.ToLower(pos[0])]
+	if !ok {
+		die("unknown direction %q (use left/right/up/down)", pos[0])
+	}
+	prompt := pos[1:]
+
+	me := env("REX_FORK_BLOCK")
+	if me == "" {
+		me = env("REX_BLOCK")
+	}
+	if me == "" {
+		die("$REX_BLOCK is not set — run inside a Rex pane")
+	}
+	cwd, _ := os.Getwd()
+
+	var cmd []string
+	var how, agent string
+	if sid := env("CLAUDE_CODE_SESSION_ID"); sid != "" {
+		agent, cmd, how = "claude", []string{"claude", "--resume", sid, "--fork-session"}, "session "+sid
+	} else {
+		// one call to find out what this pane runs
+		var p struct {
+			Foreground struct {
+				Argv0 string `json:"argv0"`
+			} `json:"foreground"`
+		}
+		_ = json.Unmarshal([]byte(rexOut("block", "call", "-b", me, "process")), &p)
+		switch p.Foreground.Argv0 {
+		case "codex":
+			agent, cmd, how = "codex", []string{"codex", "fork", "--last"}, "most recent in cwd (--last)"
+		case "claude":
+			agent, cmd, how = "claude", []string{"claude", "--continue", "--fork-session"}, "most recent in cwd (--continue)"
+		default:
+			die("this pane runs %q, not Claude Code or Codex", p.Foreground.Argv0)
+		}
+	}
+	cmd = append(cmd, prompt...)
+
+	ratio := env("REX_FORK_RATIO")
+	if ratio == "" {
+		ratio = "50"
+	}
+	sa := []string{"split", "-b", me, "--split=" + placement, "--ratio", ratio, "-c", cwd, "--json", "--"}
+	sa = append(sa, cmd...)
+	o := rexSplitJSON(sa...)
+	nb := "?"
+	if len(o.BlockIDs) > 0 {
+		nb = o.BlockIDs[0]
+	}
+	fmt.Printf("Forked this %s session (%s) into a new pane %s (%s).\n", agent, how, placement, nb)
+}
+
+// ---- init ------------------------------------------------------------------
+
+func genID() string {
+	return fmt.Sprintf("%s-%04x", time.Now().Format("0102-1504"), time.Now().UnixNano()&0xffff)
+}
+
+func selfBin() string {
+	if p, err := os.Executable(); err == nil {
+		return p
+	}
+	return "frens"
+}
+
+func cmdInit(args []string) {
+	pos, fl := parse(args)
+	if len(pos) == 0 {
+		die("usage: frens init \"<goal>\" [--name N] [--cwd D]")
+	}
+	goal := pos[0]
+	cwd := fl["cwd"]
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	id := genID()
+	dir := runDir(id)
+	if err := os.MkdirAll(filepath.Join(dir, "inbox"), 0o755); err != nil {
+		die("mkdir run dir: %v", err)
+	}
+	r := Run{Run: id, Goal: goal, Cwd: cwd}
+	_ = os.WriteFile(channelPath(r), nil, 0o644)
+
+	name := fl["name"]
+	if name == "" {
+		g := goal
+		if len(g) > 28 {
+			g = g[:28]
+		}
+		name = "frens: " + g
+	}
+
+	win := rexSplitJSON("window", "new", name, "-c", cwd, "--json", "--",
+		"tail", "-n", "+1", "-F", channelPath(r))
+	r.Window = win.WindowID
+	r.ChannelBlock = win.BlockIDs[0]
+
+	hub := rexSplitJSON("split", "-b", r.ChannelBlock, "--split=below", "--ratio", "28",
+		"-c", cwd, "--label", "hub", "--json", "--",
+		selfBin(), "hub-drain", "--run", id)
+	r.HubBlock = hub.BlockIDs[0]
+	r.LeadBlock = env("REX_BLOCK")
+
+	saveRun(r)
+	saveRoster(r, nil)
+	_ = os.WriteFile(currentPath(), []byte(id), 0o644)
+	channelAppend(r, "lead opened the team — goal: "+goal)
+
+	fmt.Printf("run:     %s\n", id)
+	fmt.Printf("goal:    %s\n", goal)
+	fmt.Printf("tab:     %s  (Channel %s, hub %s)\n", r.Window, r.ChannelBlock, r.HubBlock)
+	fmt.Printf("lead:    %s\n", r.LeadBlock)
+	fmt.Println("next: frens add <role> --harness cc --brief \"<slice>\"  for each teammate")
+}
+
+// ---- add -------------------------------------------------------------------
+
+func briefing(r Run, role, slice string) string {
+	return fmt.Sprintf(`You are "%s", one agent on a "frens" team led by another agent (the PM).
+Shared goal: %s
+
+YOUR SLICE: %s
+
+Coms (the `+"`frens`"+` CLI is on PATH; you are FRENS_ME=%s in run %s, so no flags needed):
+  frens log                        read the shared channel — do this first
+  frens roster                     see teammates + the lead
+  frens say <role|all|lead> "msg"  message a teammate / everyone / the lead
+  frens done "summary"             when your slice is complete
+Messages from teammates arrive in your input prefixed "[frens X → you]".
+Work only your slice, coordinate boundaries over the channel, and post progress
+and blockers so the PM and the user can follow. Start by running `+"`frens log`"+` and
+`+"`frens roster`"+`, then begin.`, role, r.Goal, slice, role, r.Run)
+}
+
+func cmdAdd(args []string) {
+	pos, fl := parse(args)
+	if len(pos) == 0 {
+		die("usage: frens add <role> [--harness cc|codex|sh] [--brief T] ...")
+	}
+	role := pos[0]
+	mustToken("role", role)
+	r := loadRun(fl["run"])
+	for _, m := range loadRoster(r) {
+		if m.Role == role {
+			die("role %q is already on the team", role)
+		}
+	}
+	harness := fl["harness"]
+	if harness == "" {
+		harness = "cc"
+	}
+	slice := fl["brief"]
+	if slice == "" {
+		slice = "(no slice specified; coordinate with the PM over the channel)"
+	}
+	cwd := fl["cwd"]
+	if cwd == "" {
+		cwd = r.Cwd
+	}
+	ratio := fl["ratio"]
+	if ratio == "" {
+		ratio = "50"
+	}
+
+	anchor := r.ChannelBlock
+	dir := "right"
+	if r.LastBlock != "" {
+		anchor = r.LastBlock
+	}
+	if fl["split"] != "" {
+		dir = fl["split"]
+	}
+
+	var launch []string
+	switch harness {
+	case "cc", "claude":
+		launch = []string{"claude", briefing(r, role, slice)}
+	case "codex":
+		launch = []string{"codex", briefing(r, role, slice)}
+	case "sh":
+		launch = []string{"bash"}
+	default:
+		die("unknown harness %q (cc|codex|sh)", harness)
+	}
+
+	sa := []string{"split", "-b", anchor, "--split=" + dir, "--ratio", ratio, "-c", cwd,
+		"--label", role,
+		"--env", "FRENS_ME=" + role,
+		"--env", "FRENS_RUN=" + r.Run,
+		"--env", "FRENS_HUB_BLOCK=" + r.HubBlock,
+		"--json", "--"}
+	sa = append(sa, launch...)
+	o := rexSplitJSON(sa...)
+	block := o.BlockIDs[0]
+	r.LastBlock = block
+	saveRun(r)
+
+	push(r.HubBlock, fmt.Sprintf("join %s %s %s %s", role, harness, block, b64(slice)))
+	fmt.Printf("added %s (%s) in pane %s\n", role, harness, block)
+}
+
+// ---- say / done ------------------------------------------------------------
+
+func cmdSay(args []string) {
+	pos, fl := parse(args)
+	if len(pos) < 2 {
+		die("usage: frens say <role|all|lead> \"<msg>\" [--from W]")
+	}
+	to := pos[0]
+	msg := strings.Join(pos[1:], " ")
+	from := fl["from"]
+	if from == "" {
+		from = env("FRENS_ME")
+	}
+	if from == "" {
+		from = "lead"
+	}
+	mustToken("to", to)
+	mustToken("from", from)
+	r := loadRun(fl["run"])
+	push(r.HubBlock, fmt.Sprintf("say %s %s %s", from, to, b64(msg)))
+	fmt.Printf("%s → %s: queued to hub\n", from, to)
+}
+
+func cmdDone(args []string) {
+	pos, fl := parse(args)
+	if len(pos) == 0 {
+		die("usage: frens done \"<summary>\"")
+	}
+	summary := strings.Join(pos, " ")
+	me := env("FRENS_ME")
+	if me == "" {
+		me = "lead"
+	}
+	r := loadRun(fl["run"])
+	push(r.HubBlock, fmt.Sprintf("done %s %s", me, b64(summary)))
+	fmt.Printf("%s marked done\n", me)
+}
+
+// ---- log / roster / end / runs --------------------------------------------
+
+func cmdLog(args []string) {
+	_, fl := parse(args)
+	r := loadRun(fl["run"])
+	b, err := os.ReadFile(channelPath(r))
+	if err != nil {
+		fmt.Println("(channel empty)")
+		return
+	}
+	fmt.Print(string(b))
+}
+
+func cmdRoster(args []string) {
+	_, fl := parse(args)
+	r := loadRun(fl["run"])
+	fmt.Printf("run:  %s\ngoal: %s\ntab:  %s  channel:%s  hub:%s  lead:%s\n",
+		r.Run, r.Goal, r.Window, r.ChannelBlock, r.HubBlock, r.LeadBlock)
+	m := loadRoster(r)
+	if len(m) == 0 {
+		fmt.Println("(no teammates yet)")
+		return
+	}
+	for _, x := range m {
+		fmt.Printf("  %-12s %-6s %-8s %s\n     slice: %s\n", x.Role, x.Harness, x.Status, x.Block, oneline(x.Slice))
+	}
+}
+
+func cmdEnd(args []string) {
+	_, fl := parse(args)
+	r := loadRun(fl["run"])
+	if r.Window != "" {
+		rexOut("window", "close", r.Window)
+	}
+	if b, err := os.ReadFile(currentPath()); err == nil && strings.TrimSpace(string(b)) == r.Run {
+		_ = os.Remove(currentPath())
+	}
+	fmt.Printf("closed team tab for run %s (log kept at %s)\n", r.Run, channelPath(r))
+}
+
+func cmdRuns(args []string) {
+	entries, err := os.ReadDir(root())
+	if err != nil {
+		fmt.Println("(no runs)")
+		return
+	}
+	cur := ""
+	if b, err := os.ReadFile(currentPath()); err == nil {
+		cur = strings.TrimSpace(string(b))
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(root(), e.Name(), "run.json"))
+		if err != nil {
+			continue
+		}
+		var r Run
+		if json.Unmarshal(b, &r) != nil {
+			continue
+		}
+		mark := " "
+		if r.Run == cur {
+			mark = "*"
+		}
+		fmt.Printf("%s %s  %s  (%d frens)\n", mark, r.Run, r.Goal, len(loadRoster(r)))
+	}
+}
+
+// ---- hub-drain: the single-writer coordinator ------------------------------
+
+func resolveTargets(r Run, members []Member, to, from string) [][2]string {
+	var out [][2]string // {role, block}
+	switch to {
+	case "all":
+		for _, m := range members {
+			if m.Role != from {
+				out = append(out, [2]string{m.Role, m.Block})
+			}
+		}
+	case "lead":
+		if r.LeadBlock != "" {
+			out = append(out, [2]string{"lead", r.LeadBlock})
+		}
+	default:
+		for _, m := range members {
+			if m.Role == to {
+				out = append(out, [2]string{m.Role, m.Block})
+			}
+		}
+	}
+	return out
+}
+
+func cmdHubDrain(args []string) {
+	_, fl := parse(args)
+	r := loadRun(fl["run"])
+	members := loadRoster(r)
+	fmt.Printf("frens hub draining run %s — goal: %s\n", r.Run, r.Goal)
+
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		f := strings.Fields(line)
+		switch f[0] {
+		case "say":
+			if len(f) < 4 {
+				continue
+			}
+			from, to, msg := f[1], f[2], unb64(f[3])
+			channelAppend(r, fmt.Sprintf("%s → %s: %s", from, to, msg))
+			for _, t := range resolveTargets(r, members, to, from) {
+				deliver(t[1], from, msg)
+				inboxAppend(r, t[0], from, msg)
+			}
+			fmt.Printf("· say %s→%s: %s\n", from, to, oneline(msg))
+		case "join":
+			if len(f) < 5 {
+				continue
+			}
+			role, harness, block, slice := f[1], f[2], f[3], unb64(f[4])
+			members = append(members, Member{Role: role, Harness: harness, Block: block, Status: "working", Slice: slice})
+			saveRoster(r, members)
+			channelAppend(r, fmt.Sprintf("%s joined (%s) — %s", role, harness, oneline(slice)))
+			fmt.Printf("· join %s (%s) %s\n", role, harness, block)
+		case "done":
+			if len(f) < 3 {
+				continue
+			}
+			role, summary := f[1], unb64(f[2])
+			for i := range members {
+				if members[i].Role == role {
+					members[i].Status = "done"
+				}
+			}
+			saveRoster(r, members)
+			channelAppend(r, fmt.Sprintf("[done:%s] %s", role, summary))
+			for _, t := range resolveTargets(r, members, "all", role) {
+				deliver(t[1], role, "[done] "+summary)
+			}
+			if r.LeadBlock != "" {
+				deliver(r.LeadBlock, role, "[done] "+summary)
+			}
+			fmt.Printf("· done %s: %s\n", role, oneline(summary))
+		default:
+			fmt.Printf("· ignored: %s\n", line)
+		}
+	}
+}
+
+// ---- main ------------------------------------------------------------------
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Println("usage: frens <fork|init|add|say|done|log|roster|end|runs> ...")
+		os.Exit(2)
+	}
+	args := os.Args[2:]
+	switch os.Args[1] {
+	case "fork":
+		cmdFork(args)
+	case "init":
+		cmdInit(args)
+	case "add":
+		cmdAdd(args)
+	case "say":
+		cmdSay(args)
+	case "done":
+		cmdDone(args)
+	case "log":
+		cmdLog(args)
+	case "roster":
+		cmdRoster(args)
+	case "end":
+		cmdEnd(args)
+	case "runs":
+		cmdRuns(args)
+	case "hub-drain":
+		cmdHubDrain(args)
+	case "-h", "--help", "help":
+		fmt.Println("frens — agent teams for Rex. subcommands: fork init add say done log roster end runs")
+	default:
+		die("unknown subcommand %q", os.Args[1])
+	}
+}

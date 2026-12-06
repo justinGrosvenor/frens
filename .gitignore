@@ -1,0 +1,7 @@
+# built binary
+/frens
+
+# go
+*.test
+*.out
+/dist/
