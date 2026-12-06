@@ -70,7 +70,7 @@ func TestLaunchArgv(t *testing.T) {
 		want               []string
 		wantErr            bool
 	}{
-		{"claude", "auto", []string{"claude", "--permission-mode", "bypassPermissions", "BRIEF"}, false},
+		{"claude", "auto", []string{"claude", "--dangerously-skip-permissions", "BRIEF"}, false},
 		{"cc", "manual", []string{"claude", "BRIEF"}, false},
 		{"codex", "auto", []string{"codex", "--ask-for-approval", "never", "--sandbox", "workspace-write", "BRIEF"}, false},
 		{"codex", "manual", []string{"codex", "BRIEF"}, false},

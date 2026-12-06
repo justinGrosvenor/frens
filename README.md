@@ -19,9 +19,14 @@ decomposes the goal, staffs the slices, and coordinates — it does not build.
 ## Install
 
 ```sh
-go build -o frens .        # go 1.23+; the same toolchain Rex ships with
-cp frens ~/.local/bin/      # anywhere on PATH
+./install.sh                # build + install to ~/.local/bin (atomic, re-signed)
+# by hand (go 1.23+):  go build -o frens . && mv frens ~/.local/bin/
 ```
+
+Install with `mv`, never `cp` over an existing `~/.local/bin/frens`: a running
+`frens hub-drain` holds that file open, and overwriting it in place invalidates
+the Mach-O signature cache on macOS, so every new `frens` dies with "Killed: 9".
+`install.sh` does the atomic swap and ad-hoc re-sign for you.
 
 Requires the [`rex`](https://rex.computer) CLI on PATH. No other dependencies —
 pure Go stdlib.

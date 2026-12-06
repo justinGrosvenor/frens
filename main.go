@@ -377,7 +377,11 @@ func launchArgv(harness, approvals, brief string) ([]string, error) {
 	case "cc", "claude":
 		a := []string{"claude"}
 		if approvals == "auto" {
-			a = append(a, "--permission-mode", "bypassPermissions")
+			// --dangerously-skip-permissions, NOT --permission-mode
+			// bypassPermissions: only this also clears the one-time
+			// "trust this folder?" gate a fren hits in a fresh cwd, which
+			// otherwise stalls an auto team before it does anything.
+			a = append(a, "--dangerously-skip-permissions")
 		}
 		return append(a, brief), nil
 	case "codex":
