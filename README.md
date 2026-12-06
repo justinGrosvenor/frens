@@ -46,7 +46,49 @@ frens end                                        # close the team tab (keeps the
 Teammates get `FRENS_ME` / `FRENS_RUN` / `FRENS_HUB_BLOCK` in their env, so
 inside a fren `frens say`/`log`/`done` need no flags.
 
+## Worked example
+
+Harden the tool with a team of its own. From any Rex pane:
+
+```sh
+# 1. the PM opens a team tab: a Channel pane + the hub drain pane
+frens init "harden frens: tests + README" --cwd ~/src/frens
+
+# 2. staff two slices sliced so they never touch the same file
+frens add tests --harness codex  --brief "write main_test.go for the pure helpers; run go test; frens done when green"
+frens add docs  --harness claude --brief "add a Worked example + architecture diagram to README.md only"
+
+# 3. coordinate over the shared channel
+frens say all "tests owns main_test.go, docs owns README.md, stay off each others files"
+frens log       # watch progress land
+frens roster    # who is on the team, and the pane each one is in
+
+# 4. a fren reports when its slice is green. it arrives in the lead's pane as
+#    [frens tests -> you] go build ./... and go test ./... passed
+#    and in the channel; the fren then runs `frens done "..."`
+
+# 5. close the tab once the work is integrated (the channel log is kept)
+frens end
+```
+
+Every `add` opens a real agent pane you can click into and talk to directly: it
+answers you and still reports to the channel, so the user and the PM both follow
+along.
+
 ## How it works
+
+```
+  lead (PM)
+     |  frens say  ->  rex send  ->  hub intake pane
+     v
+  hub drain   (the one writer of channel.log / roster.json / inbox/*)
+     |  deliver    ->  rex send  ->  each target pane's next turn
+     +--> fren: tests  (codex)
+     +--> fren: docs   (claude)
+     +--> fren: ...     any harness, any tailnet host
+
+  every arrow is `rex send` into a pane; local and remote are the same path
+```
 
 - **The hub owns all state.** One single-writer drain process (a pane in the
   team tab) is the only writer of the channel, roster, and inboxes. No shared
