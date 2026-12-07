@@ -16,6 +16,10 @@
 //   add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief T] ...
 //   say <role|all|lead> "<msg>" [--from W] [--run ID]
 //   done "<summary>" [--run ID]
+//   note <key> <value...> [--run ID]     record a shared team note (hub-owned)
+//   recall [key] [--run ID]              read the team notes board
+//   put [file] [--run ID]                spool a payload, print its mem:<id> handle
+//   get <mem:id|id> [--run ID]           write a spooled payload to stdout
 //   log [--tail N] [--run ID]
 //   roster [--run ID]
 //   end [--run ID]       |  rm <id>  |  runs
@@ -25,13 +29,16 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -109,6 +116,14 @@ func unb64(s string) string {
 		return ""
 	}
 	return string(b)
+}
+
+// payloadID is the content address of a payload: the first 12 hex chars of its
+// SHA-256. Pure and deterministic — identical bytes always map to the same id,
+// which is what makes the spool safe to write without the single-writer hub.
+func payloadID(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])[:12]
 }
 
 func env(k string) string { return os.Getenv(k) }
@@ -189,6 +204,16 @@ type Member struct {
 	Slice   string `json:"slice"`
 }
 
+// Note is one entry on the shared notes board: a small piece of recorded team
+// context (a decision, a fact, a convention) keyed by name. Hub-owned like the
+// roster — folded in by the single-writer drain, never written by a client.
+type Note struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+	From  string `json:"from"`
+	At    string `json:"at"`
+}
+
 func resolveRunID(flag string) string {
 	if flag != "" {
 		return flag
@@ -225,6 +250,12 @@ func saveRun(r Run) {
 
 func rosterPath(r Run) string  { return filepath.Join(runDir(r.Run), "roster.json") }
 func channelPath(r Run) string { return filepath.Join(runDir(r.Run), "channel.log") }
+func notesPath(r Run) string   { return filepath.Join(runDir(r.Run), "notes.json") }
+
+// payloadsDir holds the content-addressed payload spool; payloadPath locates one
+// payload by its id. Both are plain run-dir paths, like rosterPath.
+func payloadsDir(r Run) string            { return filepath.Join(runDir(r.Run), "payloads") }
+func payloadPath(r Run, id string) string { return filepath.Join(payloadsDir(r), id) }
 
 func loadRoster(r Run) []Member {
 	b, err := os.ReadFile(rosterPath(r))
@@ -243,6 +274,32 @@ func saveRoster(r Run, m []Member) {
 	b, _ := json.MarshalIndent(m, "", "  ")
 	if err := os.WriteFile(rosterPath(r), b, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "frens: writing roster.json failed: %v\n", err)
+	}
+}
+
+// loadNotes reads the notes board, always returning a non-nil map so callers can
+// insert into it directly. Nil/empty-safe like loadRoster: a missing, empty,
+// null, or corrupt notes.json yields an empty board rather than a failure.
+func loadNotes(r Run) map[string]Note {
+	b, err := os.ReadFile(notesPath(r))
+	if err != nil {
+		return map[string]Note{}
+	}
+	var m map[string]Note
+	if err := json.Unmarshal(b, &m); err != nil {
+		fmt.Fprintf(os.Stderr, "frens: notes.json for %s is corrupt (%v); starting empty\n", r.Run, err)
+		return map[string]Note{}
+	}
+	if m == nil {
+		return map[string]Note{}
+	}
+	return m
+}
+
+func saveNotes(r Run, m map[string]Note) {
+	b, _ := json.MarshalIndent(m, "", "  ")
+	if err := os.WriteFile(notesPath(r), b, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "frens: writing notes.json failed: %v\n", err)
 	}
 }
 
@@ -512,7 +569,7 @@ func launchArgv(harness, approvals, brief string) ([]string, error) {
 }
 
 func briefing(r Run, role, slice string) string {
-	return fmt.Sprintf(`You are "%s", one agent on a "frens" team led by another agent (the PM).
+	b := fmt.Sprintf(`You are "%s", one agent on a "frens" team led by another agent (the PM).
 Shared goal: %s
 
 YOUR SLICE: %s
@@ -530,6 +587,23 @@ treat each as a request or reply and answer over `+"`frens say`"+`. A line start
 "[done] …" means that teammate finished. Work only your slice, coordinate shared
 boundaries on the channel, and post progress and blockers. Start with `+"`frens log`"+`
 and `+"`frens roster`"+`, then begin.`, role, r.Goal, slice, r.Cwd, role, r.Run)
+
+	// A fren added later inherits the team's shared context: fold in the notes
+	// board as a short TEAM NOTES block. Omit it entirely when there are none.
+	if notes := loadNotes(r); len(notes) > 0 {
+		keys := make([]string, 0, len(notes))
+		for k := range notes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		var sb strings.Builder
+		sb.WriteString("\n\nTEAM NOTES:")
+		for _, k := range keys {
+			sb.WriteString(fmt.Sprintf("\n  %s: %s", k, notes[k].Value))
+		}
+		b += sb.String()
+	}
+	return b
 }
 
 func cmdAdd(args []string) {
@@ -769,6 +843,118 @@ func cmdRuns(args []string) {
 	}
 }
 
+// ---- notes board + payload spool -------------------------------------------
+
+// cmdNote records a shared team note. Like say/done it only pushes a framed
+// line; the single-writer hub folds it into the board (see drainLine), so two
+// frens noting at once can't corrupt notes.json.
+func cmdNote(args []string) {
+	pos, fl := parse(args)
+	mustFlags(fl, "run")
+	if len(pos) < 2 {
+		die("usage: %s", usage["note"])
+	}
+	key := pos[0]
+	mustToken("key", key)
+	value := strings.TrimSpace(strings.Join(pos[1:], " "))
+	if value == "" {
+		die("note value is empty")
+	}
+	from := env("FRENS_ME")
+	if from == "" {
+		from = "lead"
+	}
+	r := loadRun(fl["run"])
+	push(r, fmt.Sprintf("note %s %s %s", from, key, b64(value)))
+	fmt.Printf("%s noted %s\n", from, key)
+}
+
+// cmdRecall reads the notes board directly from the run dir — a client read like
+// cmdLog/cmdRoster, never a push. With a key it prints that note's value; with
+// none it lists every note.
+func cmdRecall(args []string) {
+	pos, fl := parse(args)
+	mustFlags(fl, "run")
+	r := loadRun(fl["run"])
+	notes := loadNotes(r)
+	if len(pos) > 0 {
+		key := pos[0]
+		n, ok := notes[key]
+		if !ok {
+			die("no note %q", key)
+		}
+		fmt.Println(n.Value)
+		return
+	}
+	if len(notes) == 0 {
+		fmt.Println("(no notes yet)")
+		return
+	}
+	keys := make([]string, 0, len(notes))
+	for k := range notes {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		n := notes[k]
+		fmt.Printf("%s: %s   (from %s)\n", n.Key, n.Value, n.From)
+	}
+}
+
+// cmdPut spools a payload into the content-addressed store and prints its handle.
+// Payloads are immutable + content-addressed, so a direct client write is safe:
+// the single-writer rule only governs the ORDERED channel/roster/notes stream
+// (which still goes through the hub). Two writers racing on one id write byte-
+// identical content, so the result is the same whoever wins.
+func cmdPut(args []string) {
+	pos, fl := parse(args)
+	mustFlags(fl, "run")
+	r := loadRun(fl["run"])
+	var data []byte
+	var err error
+	if len(pos) > 0 {
+		data, err = os.ReadFile(pos[0])
+		if err != nil {
+			die("reading %s: %v", pos[0], err)
+		}
+	} else {
+		data, err = io.ReadAll(os.Stdin)
+		if err != nil {
+			die("reading stdin: %v", err)
+		}
+	}
+	id := payloadID(data)
+	if err := os.MkdirAll(payloadsDir(r), 0o755); err != nil {
+		die("mkdir payloads dir: %v", err)
+	}
+	if err := os.WriteFile(payloadPath(r, id), data, 0o644); err != nil {
+		die("writing payload: %v", err)
+	}
+	fmt.Printf("mem:%s\n", id)
+}
+
+// cmdGet writes a spooled payload's raw bytes to stdout. The handle is a bare id
+// or a mem:<id>; the mem: prefix is optional and stripped before validation.
+func cmdGet(args []string) {
+	pos, fl := parse(args)
+	mustFlags(fl, "run")
+	if len(pos) == 0 {
+		die("usage: %s", usage["get"])
+	}
+	id := strings.TrimPrefix(pos[0], "mem:")
+	if !validToken(id) {
+		die("malformed handle %q (want mem:<id> or <id>)", pos[0])
+	}
+	r := loadRun(fl["run"])
+	data, err := os.ReadFile(payloadPath(r, id))
+	if err != nil {
+		die("no payload for handle %q: %v", pos[0], err)
+	}
+	if _, err := os.Stdout.Write(data); err != nil {
+		die("writing payload to stdout: %v", err)
+	}
+}
+
 // ---- hub-drain: the single-writer coordinator ------------------------------
 
 // resolveTargets returns the {role, block} pairs a message addressed to `to`
@@ -844,6 +1030,18 @@ func drainLine(r Run, members []Member, line string) []Member {
 			inboxAppend(r, t[0], from, msg)
 		}
 		fmt.Printf("· say %s→%s: %s\n", from, to, oneline(msg))
+	case "note":
+		if len(f) < 4 {
+			return members
+		}
+		from, key, value := f[1], f[2], unb64(f[3])
+		notes := loadNotes(r)
+		notes[key] = Note{Key: key, Value: value, From: from, At: time.Now().Format("15:04:05")}
+		saveNotes(r, notes)
+		// A note is recorded context, not a broadcast turn: record it on the
+		// channel but do NOT deliver into any pane.
+		channelAppend(r, fmt.Sprintf("%s noted %s: %s", from, key, value))
+		fmt.Printf("· note %s %s: %s\n", from, key, oneline(value))
 	case "join":
 		if len(f) < 5 {
 			return members
@@ -883,6 +1081,10 @@ var usage = map[string]string{
 	"add":    "frens add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief TEXT] [--cwd DIR] [--split left|right|up|down] [--ratio N] [--run ID]",
 	"say":    "frens say <role|all|lead> <message...> [--from WHO] [--run ID]   (quote the message)",
 	"done":   "frens done <summary...> [--run ID]",
+	"note":   "frens note <key> <value...> [--run ID]   (key matches [A-Za-z0-9_-])",
+	"recall": "frens recall [key] [--run ID]",
+	"put":    "frens put [file] [--run ID]   (reads stdin when no file given)",
+	"get":    "frens get <mem:id|id> [--run ID]",
 	"log":    "frens log [--tail N] [--run ID]",
 	"roster": "frens roster [--run ID]",
 	"end":    "frens end [--run ID]",
@@ -890,7 +1092,7 @@ var usage = map[string]string{
 	"runs":   "frens runs",
 }
 
-var order = []string{"fork", "init", "add", "say", "done", "log", "roster", "end", "rm", "runs"}
+var order = []string{"fork", "init", "add", "say", "done", "note", "recall", "put", "get", "log", "roster", "end", "rm", "runs"}
 
 func printAllUsage() {
 	fmt.Println("frens — agent teams for Rex")
@@ -942,6 +1144,14 @@ func main() {
 		cmdSay(args)
 	case "done":
 		cmdDone(args)
+	case "note":
+		cmdNote(args)
+	case "recall":
+		cmdRecall(args)
+	case "put":
+		cmdPut(args)
+	case "get":
+		cmdGet(args)
 	case "log":
 		cmdLog(args)
 	case "roster":

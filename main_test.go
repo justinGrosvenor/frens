@@ -33,6 +33,27 @@ func TestBase64RoundTrip(t *testing.T) {
 	}
 }
 
+func TestPayloadID(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"empty", "", "e3b0c44298fc"},
+		{"text", "hello", "2cf24dba5fb0"},
+		{"trailing newline", "hello\n", "5891b5b522d5"},
+		{"binary", "\x00\xff", "06eb7d6a69ee"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := payloadID([]byte(tc.input))
+			if got != tc.want {
+				t.Errorf("payloadID(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+			if again := payloadID([]byte(tc.input)); again != got {
+				t.Errorf("repeat payloadID(%q) = %q, first call returned %q", tc.input, again, got)
+			}
+		})
+	}
+}
+
 func TestResolveTargets(t *testing.T) {
 	run := Run{LeadBlock: "block-lead"}
 	members := []Member{
@@ -95,13 +116,13 @@ func TestParseEdgeCases(t *testing.T) {
 }
 
 func TestValidToken(t *testing.T) {
-	for _, v := range []string{"docs", "tests_v2", "a-b-c", "Role1"} {
+	// Roles and note keys share the same token syntax.
+	for _, v := range []string{"docs", "tests_v2", "a-b-c", "Role1", "schema", "schema_version"} {
 		if !validToken(v) {
 			t.Errorf("validToken(%q) = false, want true", v)
 		}
 	}
-	// empties, whitespace, and anything that could escape the inbox path.
-	for _, v := range []string{"", "has space", "../etc", "a/b", "a.b", "a\tb"} {
+	for _, v := range []string{"", "schema version", "../etc", "schema/version", "a.b", "a\tb"} {
 		if validToken(v) {
 			t.Errorf("validToken(%q) = true, want false", v)
 		}

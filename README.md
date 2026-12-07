@@ -44,6 +44,10 @@ frens add writer  --harness codex --brief "..."
 #   --harness cc|claude|codex|opencode|sh   --approvals auto (default) | manual
 frens say parser  "the schema moved to v3"       # message a teammate (or: all | lead)
 frens log                                        # the shared channel  (--tail N for the last N)
+frens note schema v3                             # pin a fact for the team
+frens recall schema                              # read one fact; omit the key for the whole board
+handle=$(frens put sample.json)                  # store a payload (reads stdin without a file)
+frens get "$handle" > copy.json                  # write the original bytes to stdout
 frens roster                                     # who's who + their panes
 frens done "parser handles v1-v3"                # a fren marks its slice complete
 frens end                                        # close the team tab (keeps the log)
@@ -92,7 +96,7 @@ along.
   lead (PM)
      |  frens say  ->  rex send  ->  hub intake pane
      v
-  hub drain   (the one writer of channel.log / roster.json / inbox/*)
+  hub drain   (the one writer of channel.log / roster.json / notes.json / inbox/*)
      |  deliver    ->  rex send  ->  each target pane's next turn
      +--> fren: tests  (codex)
      +--> fren: docs   (claude)
@@ -101,10 +105,9 @@ along.
   every arrow is `rex send` into a pane; local and remote are the same path
 ```
 
-- **The hub owns all state.** One single-writer drain process (a pane in the
-  team tab) is the only writer of the channel, roster, and inboxes. No shared
-  filesystem across machines, no locks, no replication.
-- **Frens are block-id endpoints.** A fren never writes shared state. It *pushes*
+- **The hub owns team coordination.** One drain process in the team tab writes
+  the channel, roster, notes board, and inboxes. Teammates reach the hub over Rex.
+- **Frens are block-id endpoints.** A fren *pushes*
   a framed line into the hub's intake pane with `rex send`; the hub folds it in
   and *delivers* by typing into each target pane. Rex routes `send` to any pane
   on any tailnet host, so local and remote are the same path.
@@ -112,6 +115,18 @@ along.
   takes its next turn, so the channel works for Claude Code, Codex, or anything
   else. Only *launching* a harness with an opening briefing is agent-specific —
   one `switch` in `add`.
+
+## Shared memory
+
+- **Channel** — Use `frens say` for short questions and updates. Teammates get
+  them in their panes and can catch up with `frens log`.
+- **Notes board** — Use `frens note <key> <value>` for a fact the team should
+  carry forward. Current notes appear in each new fren's briefing.
+  `frens recall [key]` reads one fact or lists the board.
+- **Payload spool** — Use `frens put [file]` for larger context. It prints a
+  `mem:` handle derived from the content, so identical bytes get the same handle.
+  Send the handle over the channel. A teammate in the same run on the same host
+  can read the bytes with `frens get mem:<id>`.
 
 ## Status
 
