@@ -11,19 +11,20 @@
 // with an opening briefing is harness-specific (see the harness switch in add).
 //
 // Subcommands (run `frens <cmd> -h` for usage):
-//   fork <left|right|up|down> [prompt]   fork THIS session into a new pane
-//   init "<goal>" [--name N] [--cwd D]   open a team tab (Channel + hub panes)
-//   add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief T] ...
-//   say <role|all|lead> "<msg>" [--from W] [--run ID]
-//   done "<summary>" [--run ID]
-//   note <key> <value...> [--run ID]     record a shared team note (hub-owned)
-//   recall [key] [--run ID]              read the team notes board
-//   put [file] [--run ID]                spool a payload, print its mem:<id> handle
-//   get <mem:id|id> [--run ID]           write a spooled payload to stdout
-//   log [--tail N] [--run ID]
-//   roster [--run ID]
-//   end [--run ID]       |  rm <id>  |  runs
-//   hub-drain --run ID                   (internal: the single-writer coordinator)
+//
+//	fork <left|right|up|down> [prompt]   fork THIS session into a new pane
+//	init "<goal>" [--name N] [--cwd D]   open a team tab (Channel + hub panes)
+//	add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief T] ...
+//	say <role|all|lead> "<msg>" [--from W] [--run ID]
+//	done "<summary>" [--run ID]
+//	note <key> <value...> [--run ID]     record a shared team note (hub-owned)
+//	recall [key] [--run ID]              read the team notes board
+//	put [file] [--run ID]                spool a payload, print its mem:<id> handle
+//	get <mem:id|id> [--run ID]           write a spooled payload to stdout
+//	log [--tail N] [--run ID]
+//	roster [--run ID]
+//	end [--run ID]       |  rm <id>  |  runs
+//	hub-drain --run ID                   (internal: the single-writer coordinator)
 package main
 
 import (
