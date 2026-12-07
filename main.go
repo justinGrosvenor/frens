@@ -83,6 +83,29 @@ func rexOut(args ...string) string {
 	return out.String()
 }
 
+// rexTry runs rex like rexOut but RETURNS the error instead of dying, for
+// callers that must survive a failed invocation. Delivering to a pane that has
+// closed, or that lives on a host the local rex server can't reach, must never
+// take down the single-writer hub — one dead endpoint can't be allowed to brick
+// the whole team's coordination.
+func rexTry(args ...string) (string, error) {
+	cmd := exec.Command("rex", args...)
+	var out, errb strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(errb.String())
+		if msg == "" {
+			msg = strings.TrimSpace(out.String())
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return out.String(), fmt.Errorf("rex %s failed: %s", strings.Join(args, " "), msg)
+	}
+	return out.String(), nil
+}
+
 type splitOut struct {
 	BlockIDs []string `json:"block_ids"`
 	WindowID string   `json:"window_id"`

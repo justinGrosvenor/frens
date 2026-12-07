@@ -7,8 +7,8 @@ channel toward one goal.
 
 Unlike headless subagents, frens are *panes*: you see every teammate, you can
 steer any of them directly, and they message each other over a channel that
-rides Rex's own transport — so a teammate can be in the next pane or on another
-box across your tailnet, with no difference in the code.
+rides Rex's own transport. Teammate panes can run locally or on a Rex host
+across your tailnet.
 
 ## Why
 
@@ -41,9 +41,11 @@ frens fork left|right|up|down [prompt]
 frens init "ship the import pipeline"            # opens a team tab (Channel + hub panes)
 frens add parser  --harness cc    --brief "..."  # spawn a teammate pane, briefed on its slice
 frens add writer  --harness codex --brief "..."
+frens add docs    --harness cc --model sonnet --account docs --host buildbox --brief "..."
 #   --harness cc|claude|codex|opencode|sh   --approvals auto (default) | manual
 frens say parser  "the schema moved to v3"       # message a teammate (or: all | lead)
-frens log                                        # the shared channel  (--tail N for the last N)
+frens log                                        # the plain channel log
+frens channel --tail 10                          # current roster + the last 10 channel lines
 frens note schema v3                             # pin a fact for the team
 frens recall schema                              # read one fact; omit the key for the whole board
 handle=$(frens put sample.json)                  # store a payload (reads stdin without a file)
@@ -118,9 +120,7 @@ along.
      |  deliver    ->  rex send  ->  each target pane's next turn
      +--> fren: tests  (codex)
      +--> fren: docs   (claude)
-     +--> fren: ...     any harness, any tailnet host
-
-  every arrow is `rex send` into a pane; local and remote are the same path
+     +--> fren: ...     other teammate panes
 ```
 
 - **The hub owns team coordination.** One drain process in the team tab writes
@@ -128,17 +128,43 @@ along.
 - **The lead reads the channel.** The hub never types into the PM's terminal.
   Messages (including `frens say lead`) and completion reports appear in the
   Channel pane and in `frens log`, so the PM can keep typing uninterrupted.
-- **Frens are block-id endpoints.** A fren *pushes*
-  a framed line into the hub's intake pane with `rex send`; the hub folds it in
-  and *delivers* by typing into each target pane. Rex routes `send` to any pane
-  on any tailnet host, so local and remote are the same path. Delivery types the
+- **Transport frames.** A sender pushes a line into the hub with `rex send`.
+  A line of up to 900 bytes fits in one frame. For a longer line, the sender
+  holds the run's push lock across the whole sequence and sends
+  `chunk <msgid> <seq> <total> <b64>` frames. Each carries part of the original
+  line. The drain groups frames by message ID, orders them by sequence number
+  (starting at zero), and processes the complete line once all parts arrive.
+  The drain buffers up to 64 incomplete messages and 1 MiB of decoded frame
+  data in total. If either limit is exceeded, it drops the oldest incomplete
+  message and records the drop in the channel.
+- **Delivery.** The hub targets a teammate by its Rex block ID. It types the
   message, waits `FRENS_DELIVER_DELAY_MS` (default 150), then presses enter — the
   pause gives TUIs that debounce paste-style input time to settle, so the enter
   lands as submit rather than a dropped keystroke.
-- **Harness-agnostic coms.** Typing into a pane is how any interactive agent
-  takes its next turn, so the channel works for Claude Code, Codex, or anything
-  else. Only *launching* a harness with an opening briefing is agent-specific —
-  one `switch` in `add`.
+- **Launch dimensions.** `add` builds the harness argv and environment before
+  asking Rex to open the pane. For Claude Code and Codex, `--model ID` passes
+  `--model ID` before the opening prompt. OpenCode and shell panes ignore it.
+  `--account ID` selects a profile directory on the destination host. Sign in
+  there beforehand using the harness's normal login.
+
+  | Harness | Directory selected by `--account ID` | Environment variable |
+  | --- | --- | --- |
+  | Claude Code | `~/.claude-ID` | `CLAUDE_CONFIG_DIR` |
+  | Codex | `~/.codex-ID` | `CODEX_HOME` |
+  | OpenCode | `~/.local/share/opencode-ID` | `XDG_DATA_HOME` |
+
+  An absolute directory path also works. An API key in the destination
+  environment can take precedence over a saved login. Shell panes receive the
+  account selector as `FRENS_ACCOUNT`.
+- **Remote placement.** `--host HOST` runs `rex -S HOST split` in the
+  destination’s default session. Rex needs one unambiguous destination session,
+  along with frens, the harness, and the working directory
+  (`--cwd` overrides the team's directory). The remote pane receives the brief
+  in its argv. The hub uses its local copy to populate the roster.
+- **Channel view.** `frens channel` reads `roster.json` for each role's
+  harness and status, then formats `channel.log` with a consistent colour per
+  role. `--tail N` limits the log lines and keeps the roster visible. The
+  Channel pane opened by `init` follows the live log.
 
 ## Shared memory
 
@@ -154,12 +180,22 @@ along.
 
 ## Status
 
-Early. The coordination substrate (fork, init/add/say/done/log/roster/end/rm,
-the hub drain, push delivery) works. Pushes into the hub are serialized with a
-host-local lock, so concurrent frens don't corrupt the single-writer stream;
-cross-host serialization waits on remote placement (a planned flag — the coms
-are already host-agnostic). Message framing is base64 over the PTY: a frame over
-~900 bytes is refused rather than silently truncated, until payload chunking
-lands (planned) — but a fren's launch brief rides a file, not a frame, so briefs
-have no length limit. A message addressed to a role that hasn't joined yet is
-held and delivered when it joins, rather than dropped.
+Long messages, notes, and completion summaries can span multiple PTY frames.
+Senders on the same host share a per-run push lock. A message addressed to a
+role that hasn't joined yet is held until it joins. Launch briefs still travel
+in the harness argv, with a copy in the run directory for the hub's roster.
+
+`frens add` accepts `--model`, `--account`, and `--host`. `frens channel` shows
+the roster and a colour-coded snapshot of the channel. Set `NO_COLOR=1` for a
+plain view, or use `frens log` for the original channel text.
+
+Remote placement currently covers the launch. Hub delivery between independent
+Rex servers is a follow-up. If sending text to a pane fails, the hub skips
+Enter for that pane. A failed text send or Enter produces a channel entry
+`(delivery to <block> failed: ...)`. The hub continues with the remaining
+recipients and subsequent messages.
+Remote teammates need access to the run directory (`~/.frens/<run-id>`) for
+commands that read team state. Prepare any Claude Code folder trust on the
+destination.
+`frens end` closes the local team tab. Close remote panes on their Rex host
+when the team is finished.

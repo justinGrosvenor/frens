@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -43,6 +44,7 @@ func cmdHubDrain(args []string) {
 	r := loadRun(fl["run"])
 	members := loadRoster(r)
 	pending := map[string][]pendingMsg{} // messages for roles that have not joined yet
+	chunks := map[string]*chunkReasm{}   // in-flight chunked messages, keyed by msgid
 	fmt.Printf("frens hub draining run %s — goal: %s\n", r.Run, r.Goal)
 
 	// bufio.Reader (not Scanner): no per-line length cap, and a read error on
@@ -51,7 +53,7 @@ func cmdHubDrain(args []string) {
 	for {
 		raw, err := rd.ReadString('\n')
 		if line := strings.TrimSpace(raw); line != "" {
-			members = drainLine(r, members, pending, line)
+			members = drainLine(r, members, pending, chunks, line)
 		}
 		if err != nil {
 			if err != io.EOF {
@@ -68,9 +70,38 @@ func cmdHubDrain(args []string) {
 // holds it and flushes it when that role's join frame lands (see drainLine).
 type pendingMsg struct{ from, msg string }
 
-func drainLine(r Run, members []Member, pending map[string][]pendingMsg, line string) []Member {
+// chunkReasm holds the partial payload of one chunked message as its frames
+// arrive. parts is keyed by seq so an out-of-order or duplicate seq is
+// idempotent — a repeat overwrites the same slot and never double-counts toward
+// completion. stamp (arrival of the first frame) orders eviction when the
+// reassembly buffer is over its bounds; bytes is this message's buffered size,
+// summed for the global byte cap.
+type chunkReasm struct {
+	total int
+	parts map[int]string
+	bytes int
+	stamp int64
+}
+
+// Bounds on the reassembly buffer, so a flood of chunk frames or a message whose
+// frames never all arrive cannot grow the drain's memory without limit. On
+// overflow the oldest in-flight message is dropped with a channel note.
+const (
+	maxReasmMsgs  = 64
+	maxReasmBytes = 1 << 20 // 1 MiB across all in-flight chunked messages
+)
+
+func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks map[string]*chunkReasm, line string) []Member {
 	f := strings.Fields(line)
+	if len(f) == 0 {
+		// Blank or whitespace-only line. cmdHubDrain already skips these, but
+		// drainLine is also re-entered on a reassembled line (see drainChunk), so
+		// guard here too rather than index f[0] on an empty slice.
+		return members
+	}
 	switch f[0] {
+	case "chunk":
+		return drainChunk(r, members, pending, chunks, f, line)
 	case "say":
 		if len(f) < 4 {
 			return members
@@ -86,7 +117,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, line st
 			channelAppend(r, fmt.Sprintf("(held for %q until it joins)", to))
 		}
 		for _, t := range targets {
-			deliver(t[1], from, msg)
+			deliver(r, t[1], from, msg)
 			inboxAppend(r, t[0], from, msg)
 		}
 		fmt.Printf("· say %s→%s: %s\n", from, to, oneline(msg))
@@ -115,7 +146,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, line st
 		// Flush any messages that arrived for this role before it joined.
 		if queued := pending[role]; len(queued) > 0 {
 			for _, pm := range queued {
-				deliver(block, pm.from, pm.msg)
+				deliver(r, block, pm.from, pm.msg)
 				inboxAppend(r, role, pm.from, pm.msg)
 			}
 			delete(pending, role)
@@ -134,11 +165,93 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, line st
 		saveRoster(r, members)
 		channelAppend(r, fmt.Sprintf("[done:%s] %s", role, summary))
 		for _, t := range resolveTargets(r, members, "all", role) {
-			deliver(t[1], role, "[done] "+summary)
+			deliver(r, t[1], role, "[done] "+summary)
 		}
 		fmt.Printf("· done %s: %s\n", role, oneline(summary))
 	default:
 		fmt.Printf("· ignored: %s\n", line)
 	}
 	return members
+}
+
+// drainChunk accumulates one `chunk <msgid> <seq> <total> <b64>` frame. When all
+// `total` parts of a msgid have arrived it reconstructs the original framed line
+// and feeds it back through drainLine, so a chunked message is processed exactly
+// as if it had arrived whole. Out-of-order and duplicate seqs are safe (parts is
+// keyed by seq); a bad or inconsistent frame is dropped without corrupting the
+// buffer, which is also bounded (see boundChunks).
+func drainChunk(r Run, members []Member, pending map[string][]pendingMsg, chunks map[string]*chunkReasm, f []string, line string) []Member {
+	if len(f) < 5 {
+		return members
+	}
+	id, part := f[1], unb64(f[4])
+	seq, err1 := strconv.Atoi(f[2])
+	total, err2 := strconv.Atoi(f[3])
+	// Reject a malformed frame. part == "" means unb64 failed (it swallows the
+	// decode error) or the piece is empty; chunkFrames never emits an empty chunk,
+	// so either way accepting it would count a bad frame toward completion —
+	// silently truncating the reassembled line and evading the byte accounting.
+	if err1 != nil || err2 != nil || total <= 0 || seq < 0 || seq >= total || part == "" {
+		fmt.Printf("· chunk: bad frame %q\n", oneline(line))
+		return members
+	}
+	st := chunks[id]
+	switch {
+	case st == nil:
+		st = &chunkReasm{total: total, parts: map[int]string{}, stamp: time.Now().UnixNano()}
+		chunks[id] = st
+	case total != st.total:
+		// Same id, disagreeing total: a corrupt or colliding stream. Drop the
+		// partial rather than reassemble a mangled line.
+		delete(chunks, id)
+		channelAppend(r, fmt.Sprintf("(dropped chunked message %s: inconsistent total)", id))
+		return members
+	}
+	if _, dup := st.parts[seq]; !dup {
+		st.parts[seq] = part
+		st.bytes += len(part)
+	}
+	boundChunks(r, chunks)
+	if chunks[id] == nil {
+		// This message alone exceeded the byte cap and was just evicted.
+		return members
+	}
+	if len(st.parts) < st.total {
+		return members // still waiting on more frames
+	}
+	var sb strings.Builder
+	for i := 0; i < st.total; i++ {
+		sb.WriteString(st.parts[i])
+	}
+	delete(chunks, id)
+	fmt.Printf("· chunk %s complete (%d parts, %d bytes)\n", id, st.total, sb.Len())
+	return drainLine(r, members, pending, chunks, sb.String())
+}
+
+// boundChunks drops the oldest in-flight chunked message (noting it on the
+// channel) until both the message-count and total-byte caps hold. Called after
+// each frame is buffered.
+func boundChunks(r Run, chunks map[string]*chunkReasm) {
+	for len(chunks) > maxReasmMsgs || totalChunkBytes(chunks) > maxReasmBytes {
+		oldest, oldestStamp := "", int64(0)
+		for id, st := range chunks {
+			if oldest == "" || st.stamp < oldestStamp {
+				oldest, oldestStamp = id, st.stamp
+			}
+		}
+		if oldest == "" {
+			return
+		}
+		st := chunks[oldest]
+		delete(chunks, oldest)
+		channelAppend(r, fmt.Sprintf("(dropped incomplete chunked message %s: %d/%d parts, reassembly buffer full)", oldest, len(st.parts), st.total))
+	}
+}
+
+func totalChunkBytes(chunks map[string]*chunkReasm) int {
+	n := 0
+	for _, st := range chunks {
+		n += st.bytes
+	}
+	return n
 }

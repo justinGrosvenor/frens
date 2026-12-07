@@ -152,10 +152,11 @@ func cmdInit(args []string) {
 // with its opening brief. approvals "auto" launches the agent non-blocking — no
 // human approval prompts, since a fren works unattended in a known cwd; "manual"
 // leaves the harness's normal in-pane prompts.
-func launchArgv(harness, approvals, brief string) ([]string, error) {
+func launchArgv(harness, approvals, brief, model string) ([]string, error) {
+	var a []string
 	switch harness {
 	case "cc", "claude":
-		a := []string{"claude"}
+		a = []string{"claude"}
 		if approvals == "auto" {
 			// --dangerously-skip-permissions, NOT --permission-mode
 			// bypassPermissions: only this also clears the one-time
@@ -163,7 +164,6 @@ func launchArgv(harness, approvals, brief string) ([]string, error) {
 			// otherwise stalls an auto team before it does anything.
 			a = append(a, "--dangerously-skip-permissions")
 		}
-		return append(a, brief), nil
 	case "codex":
 		// -c shell_environment_policy.inherit=all: codex's default policy does NOT
 		// pass the parent process env into model-generated shell commands, so a
@@ -171,7 +171,7 @@ func launchArgv(harness, approvals, brief string) ([]string, error) {
 		// misidentifies itself (resolveFrom falls through to "lead"). inherit=all
 		// propagates them, and our FRENS_*/REX_* vars don't match codex's default
 		// secret excludes. In both modes — identity is independent of approvals.
-		a := []string{"codex", "-c", "shell_environment_policy.inherit=all"}
+		a = []string{"codex", "-c", "shell_environment_policy.inherit=all"}
 		if approvals == "auto" {
 			// danger-full-access, NOT workspace-write: workspace-write sandboxes the
 			// fren away from the Rex unix socket, so `frens say`/`done` can't reach
@@ -180,7 +180,6 @@ func launchArgv(harness, approvals, brief string) ([]string, error) {
 			// --dangerously-skip-permissions for an unattended, trusted fren.
 			a = append(a, "--ask-for-approval", "never", "--sandbox", "danger-full-access")
 		}
-		return append(a, brief), nil
 	case "opencode":
 		// Verified against opencode 1.19.6. Needs provider creds (`opencode auth`)
 		// configured to actually run. auto: the non-interactive agent loop with
@@ -195,6 +194,36 @@ func launchArgv(harness, approvals, brief string) ([]string, error) {
 	default:
 		return nil, fmt.Errorf("unknown harness %q (cc|claude|codex|opencode|sh)", harness)
 	}
+	if model != "" {
+		a = append(a, "--model", model)
+	}
+	return append(a, brief), nil
+}
+
+// accountConfig selects an existing login directory. A named account is
+// relative to the destination user's home. Absolute paths are passed through.
+func accountConfig(harness, account string) (key, value string) {
+	if account == "" {
+		return "", ""
+	}
+	if !filepath.IsAbs(account) {
+		mustToken("account", account)
+	}
+	var dir string
+	switch harness {
+	case "cc", "claude":
+		key, dir = "CLAUDE_CONFIG_DIR", ".claude-"+account
+	case "codex":
+		key, dir = "CODEX_HOME", ".codex-"+account
+	case "opencode":
+		key, dir = "XDG_DATA_HOME", filepath.Join(".local", "share", "opencode-"+account)
+	default:
+		return "FRENS_ACCOUNT", account
+	}
+	if filepath.IsAbs(account) {
+		dir = account
+	}
+	return key, dir
 }
 
 func briefing(r Run, role, slice string) string {
@@ -243,11 +272,15 @@ and `+"`frens roster`"+`, then begin.`, role, r.Goal, slice, r.Cwd, role, r.Run)
 // round-trips, and UseNumber keeps large integers (timestamps) from being
 // rewritten in float/exponent form.
 func seedClaudeTrust(cwd string) {
+	seedClaudeTrustAt(cwd, home())
+}
+
+func seedClaudeTrustAt(cwd, configDir string) {
 	abs, err := filepath.Abs(cwd)
 	if err != nil {
 		abs = cwd
 	}
-	path := filepath.Join(home(), ".claude.json")
+	path := filepath.Join(configDir, ".claude.json")
 	f, err := os.Open(path)
 	if err != nil {
 		return // no config yet; claude handles first-run trust itself
@@ -287,7 +320,12 @@ func seedClaudeTrust(cwd string) {
 
 func cmdAdd(args []string) {
 	pos, fl := parse(args)
-	mustFlags(fl, "harness", "approvals", "brief", "cwd", "split", "ratio", "run")
+	mustFlags(fl, "harness", "approvals", "brief", "cwd", "split", "ratio", "run", "account", "model", "host")
+	for _, k := range []string{"account", "model", "host"} {
+		if v, ok := fl[k]; ok && v == "" {
+			die("--%s requires a value", k)
+		}
+	}
 	if len(pos) == 0 {
 		die("usage: %s", usage["add"])
 	}
@@ -324,6 +362,25 @@ func cmdAdd(args []string) {
 	if cwd == "" {
 		cwd = r.Cwd
 	}
+	// The working directory in the prompt follows --cwd on either host.
+	briefRun := r
+	briefRun.Cwd = cwd
+	launch, err := launchArgv(harness, approvals, briefing(briefRun, role, slice), fl["model"])
+	if err != nil {
+		die("%v", err)
+	}
+	host := fl["host"]
+	key, value := accountConfig(harness, fl["account"])
+	if key != "" && key != "FRENS_ACCOUNT" && !filepath.IsAbs(value) {
+		if host == "" {
+			value = filepath.Join(home(), value)
+		} else {
+			// Rex --env passes literal strings. Resolve a named account on
+			// the destination, keeping all user input in positional args.
+			launch = append([]string{"sh", "-c", `setting="$1=$HOME/$2"; shift 2; exec env "$setting" "$@"`, "frens-account", key, value}, launch...)
+			key = ""
+		}
+	}
 	// The brief no longer rides the join frame (it could exceed the push-frame
 	// limit); store it as a file the drain reads into the roster. The fren's
 	// actual prompt still goes through the harness argv below, unframed.
@@ -335,8 +392,12 @@ func cmdAdd(args []string) {
 	}
 	// Pre-accept the folder-trust gate for a Claude Code fren so it does not
 	// stall on the "trust this folder?" dialog in its cwd.
-	if harness == "cc" || harness == "claude" {
-		seedClaudeTrust(cwd)
+	if host == "" && (harness == "cc" || harness == "claude") {
+		if key == "CLAUDE_CONFIG_DIR" {
+			seedClaudeTrustAt(cwd, value)
+		} else {
+			seedClaudeTrust(cwd)
+		}
 	}
 	ratio := fl["ratio"]
 	if ratio == "" {
@@ -356,22 +417,27 @@ func cmdAdd(args []string) {
 		dir = d
 	}
 
-	launch, err := launchArgv(harness, approvals, briefing(r, role, slice))
-	if err != nil {
-		die("%v", err)
+	sa := []string{"split", "-b", anchor}
+	if host != "" {
+		// The destination server resolves its own default session and pane.
+		sa = []string{"-S", host, "split"}
 	}
-
-	sa := []string{"split", "-b", anchor, "--split=" + dir, "--ratio", ratio, "-c", cwd,
+	sa = append(sa, "--split="+dir, "--ratio", ratio, "-c", cwd,
 		"--label", role,
-		"--env", "FRENS_ME=" + role,
-		"--env", "FRENS_RUN=" + r.Run,
-		"--env", "FRENS_HUB_BLOCK=" + r.HubBlock,
-		"--json", "--"}
+		"--env", "FRENS_ME="+role,
+		"--env", "FRENS_RUN="+r.Run,
+		"--env", "FRENS_HUB_BLOCK="+r.HubBlock)
+	if key != "" {
+		sa = append(sa, "--env", key+"="+value)
+	}
+	sa = append(sa, "--json", "--")
 	sa = append(sa, launch...)
 	o := rexSplitJSON(sa...)
 	block := firstBlock(o, "fren pane")
-	r.LastBlock = block
-	saveRun(r)
+	if host == "" {
+		r.LastBlock = block
+		saveRun(r)
+	}
 
 	push(r, fmt.Sprintf("join %s %s %s", role, harness, block))
 	fmt.Printf("added %s (%s, approvals=%s) in pane %s\n", role, harness, approvals, block)

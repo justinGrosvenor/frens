@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -191,33 +192,40 @@ func TestForkDirs(t *testing.T) {
 
 func TestLaunchArgv(t *testing.T) {
 	for _, tc := range []struct {
-		harness, approvals string
-		want               []string
-		wantErr            bool
+		harness, approvals, model string
+		want                      []string
+		wantErr                   bool
 	}{
-		{"claude", "auto", []string{"claude", "--dangerously-skip-permissions", "BRIEF"}, false},
-		{"cc", "manual", []string{"claude", "BRIEF"}, false},
-		{"codex", "auto", []string{"codex", "-c", "shell_environment_policy.inherit=all", "--ask-for-approval", "never", "--sandbox", "danger-full-access", "BRIEF"}, false},
-		{"codex", "manual", []string{"codex", "-c", "shell_environment_policy.inherit=all", "BRIEF"}, false},
-		{"opencode", "auto", []string{"opencode", "run", "--auto", "BRIEF"}, false},
-		{"opencode", "manual", []string{"opencode", "--prompt", "BRIEF"}, false},
-		{"sh", "auto", []string{"bash"}, false},
-		{"nope", "auto", nil, true},
+		{"claude", "auto", "", []string{"claude", "--dangerously-skip-permissions", "BRIEF"}, false},
+		{"cc", "manual", "", []string{"claude", "BRIEF"}, false},
+		{"codex", "auto", "", []string{"codex", "-c", "shell_environment_policy.inherit=all", "--ask-for-approval", "never", "--sandbox", "danger-full-access", "BRIEF"}, false},
+		{"codex", "manual", "", []string{"codex", "-c", "shell_environment_policy.inherit=all", "BRIEF"}, false},
+		{"opencode", "auto", "", []string{"opencode", "run", "--auto", "BRIEF"}, false},
+		{"opencode", "manual", "", []string{"opencode", "--prompt", "BRIEF"}, false},
+		{"sh", "auto", "", []string{"bash"}, false},
+		{"nope", "auto", "", nil, true},
+		{"cc", "auto", "sonnet", []string{"claude", "--dangerously-skip-permissions", "--model", "sonnet", "BRIEF"}, false},
+		{"claude", "manual", "opus", []string{"claude", "--model", "opus", "BRIEF"}, false},
+		{"codex", "manual", "test-model", []string{"codex", "-c", "shell_environment_policy.inherit=all", "--model", "test-model", "BRIEF"}, false},
+		{"opencode", "manual", "unused", []string{"opencode", "--prompt", "BRIEF"}, false},
+		{"sh", "auto", "unused", []string{"bash"}, false},
 	} {
-		got, err := launchArgv(tc.harness, tc.approvals, "BRIEF")
-		if tc.wantErr {
-			if err == nil {
-				t.Errorf("launchArgv(%q): expected error", tc.harness)
+		t.Run(tc.harness+"/"+tc.approvals+"/"+tc.model, func(t *testing.T) {
+			got, err := launchArgv(tc.harness, tc.approvals, "BRIEF", tc.model)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("launchArgv(%q): expected error", tc.harness)
+				}
+				return
 			}
-			continue
-		}
-		if err != nil {
-			t.Errorf("launchArgv(%q): unexpected error %v", tc.harness, err)
-			continue
-		}
-		if !slices.Equal(got, tc.want) {
-			t.Errorf("launchArgv(%q,%q) = %v, want %v", tc.harness, tc.approvals, got, tc.want)
-		}
+			if err != nil {
+				t.Errorf("launchArgv(%q): unexpected error %v", tc.harness, err)
+				return
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("launchArgv(%q,%q) = %v, want %v", tc.harness, tc.approvals, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -350,8 +358,329 @@ func TestDrainHoldsMessageForUnjoinedRole(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending := map[string][]pendingMsg{}
-	drainLine(r, nil, pending, "say alice bob "+b64("ping"))
+	drainLine(r, nil, pending, map[string]*chunkReasm{}, "say alice bob "+b64("ping"))
 	if len(pending["bob"]) != 1 || pending["bob"][0].from != "alice" || pending["bob"][0].msg != "ping" {
 		t.Fatalf("message to an unjoined role was not held: %+v", pending)
+	}
+}
+
+// Exercise the command so NO_COLOR, the roster header, and --tail are checked
+// together against the same run files that the hub writes.
+func TestChannelPlainSnapshot(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("NO_COLOR", "1")
+	r := Run{Run: "snapshot", Goal: "read the channel"}
+	if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	saveRun(r)
+	saveRoster(r, []Member{{Role: "reviewer", Harness: "codex", Status: "done"}})
+	channelAppend(r, "lead → all: old message")
+	channelAppend(r, "lead → all: newest message")
+
+	output, err := os.CreateTemp(t.TempDir(), "channel")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStdout := os.Stdout
+	os.Stdout = output
+	defer func() { os.Stdout = oldStdout }()
+	cmdChannel([]string{"--run", r.Run, "--tail", "1"})
+	if err := output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(output.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := string(raw)
+	if strings.Contains(view, "\x1b") || strings.Contains(view, "old message") {
+		t.Errorf("plain --tail 1 view contains an escape or an older message: %q", view)
+	}
+	for _, want := range []string{"reviewer", "codex", "done", "newest message"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("view missing %q: %q", want, view)
+		}
+	}
+}
+
+func TestRoleColor(t *testing.T) {
+	palette := []int{31, 32, 33, 34, 35, 36, 91, 92, 93, 94, 95, 96}
+	colors := make(map[int]bool)
+	for _, role := range []string{"lead", "dev-scale", "qa", "docs", strings.Repeat("a", 200)} {
+		code := roleColor(role)
+		if !slices.Contains(palette, code) {
+			t.Errorf("roleColor(%q) = %d, outside the role palette", role, code)
+		}
+		if roleColor(role) != code {
+			t.Errorf("roleColor(%q) changed between calls", role)
+		}
+		colors[code] = true
+	}
+	if len(colors) < 2 {
+		t.Error("all roles received the same colour")
+	}
+}
+
+// The fake Rex records send/enter pairs as the lines the intake pane would
+// receive. No teammate pane, server, or network is needed for the round trip.
+func TestPushChunkRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	r := Run{Run: "chunks", HubBlock: "test-hub"}
+	if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const rex = `#!/bin/sh
+[ "$#" = 4 ] && [ "$2" = "-b" ] && [ "$3" = "test-hub" ] || exit 1
+case "$1" in
+	send) printf '%s' "$4" >> "$WIRE" ;;
+	send-key) [ "$4" = enter ] && printf '\n' >> "$WIRE" ;;
+	*) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "rex"), []byte(rex), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wire := filepath.Join(dir, "wire")
+	t.Setenv("WIRE", wire)
+	t.Setenv("PATH", dir)
+	short := "say qa lead " + b64("one frame")
+	push(r, short)
+	value := strings.Repeat("こんにちは\nchunk ", 125) + "✓"
+	push(r, "note qa design "+b64(value))
+
+	raw, err := os.ReadFile(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) < 3 || lines[0] != short {
+		t.Fatalf("expected an unchanged short frame and multiple chunks, got %d lines", len(lines))
+	}
+	chunks := lines[1:]
+	var msgID string
+	for i, line := range chunks {
+		f := strings.Fields(line)
+		if len(line) > maxFrameBytes || len(f) != 5 || f[0] != "chunk" {
+			t.Fatalf("invalid chunk frame %d (%d bytes): %q", i, len(line), line)
+		}
+		if i == 0 {
+			msgID = f[1]
+		}
+		if f[1] != msgID || f[2] != strconv.Itoa(i) || f[3] != strconv.Itoa(len(chunks)) {
+			t.Fatalf("unexpected chunk header at position %d: %v", i, f[:4])
+		}
+	}
+
+	// Hold seq 0 back and replay another seq twice. Neither an incomplete
+	// message nor a duplicate should cause an early write to the notes board.
+	pending := map[string][]pendingMsg{}
+	reassembly := map[string]*chunkReasm{}
+	for i := len(chunks) - 1; i >= 1; i-- {
+		drainLine(r, nil, pending, reassembly, chunks[i])
+	}
+	drainLine(r, nil, pending, reassembly, chunks[1])
+	if _, recorded := loadNotes(r)["design"]; recorded {
+		t.Fatal("incomplete note reached the board")
+	}
+	drainLine(r, nil, pending, reassembly, chunks[0])
+	note := loadNotes(r)["design"]
+	if note.From != "qa" || note.Value != value {
+		t.Fatalf("reassembled note from %q has %d bytes, want qa and %d original bytes", note.From, len(note.Value), len(value))
+	}
+	if len(reassembly) != 0 {
+		t.Fatal("completed message retained in reassembly map")
+	}
+}
+
+func TestAddRemotePlacement(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	r := Run{Run: "placement", HubBlock: "local-hub", LastBlock: "local-last", Cwd: "/work"}
+	if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	saveRun(r)
+	const rex = `#!/bin/sh
+case "$1" in
+	send) printf '%s' "$4" > "$JOIN_FRAME"; exit $? ;;
+	send-key) exit 0 ;;
+esac
+[ "$1" = "-S" ] && [ "$2" = buildbox ] || exit 1
+case "$3" in
+	split)
+		printf '%s\0' "$@" > "$SPLIT_ARGS"
+		echo '{"block_ids":["remote-block"]}' ;;
+	*) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "rex"), []byte(rex), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	argsFile := filepath.Join(dir, "split-args")
+	joinFile := filepath.Join(dir, "join-frame")
+	t.Setenv("JOIN_FRAME", joinFile)
+	t.Setenv("SPLIT_ARGS", argsFile)
+	t.Setenv("PATH", dir)
+	cmdAdd([]string{"docs", "--run", r.Run, "--harness", "codex", "--host", "buildbox",
+		"--model", "model-id", "--account", "/accounts/docs", "--brief", "write the guide"})
+
+	raw, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	argv := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	for _, pair := range [][2]string{{"-c", "/work"}, {"--env", "CODEX_HOME=/accounts/docs"}, {"--model", "model-id"}} {
+		found := false
+		for i := 1; i < len(argv); i++ {
+			if argv[i-1] == pair[0] && argv[i] == pair[1] {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("remote split missing %q", pair)
+		}
+	}
+	if slices.Contains(argv, "-s") || slices.Contains(argv, "-b") || loadRun(r.Run).LastBlock != r.LastBlock {
+		t.Error("remote split used or replaced the local anchor")
+	}
+	if !strings.Contains(argv[len(argv)-1], "write the guide") || readBrief(r, "docs") != "write the guide" {
+		t.Error("brief missing from the remote prompt or the hub's local copy")
+	}
+	frame, err := os.ReadFile(joinFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(frame) != "join docs codex remote-block" {
+		t.Errorf("remote join frame = %q", frame)
+	}
+}
+
+func TestFormatChannelLine(t *testing.T) {
+	const stamp = "[12:34:56] "
+	const width = 6
+	sgr := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	for _, tc := range []struct {
+		name, body, role, want string
+	}{
+		{"say", "writer → lead: use A → B: retry", "writer", "→ lead  use A → B: retry"},
+		{"join", "writer joined (cc) — map A → B", "writer", "joined (cc) — map A → B"},
+		{"note", "writer noted schema: A → B", "writer", "noted schema: A → B"},
+		{"done", "[done:writer] tests passed", "writer", "✓ done  tests passed"},
+		{"opened", "lead opened the team — goal: ship", "lead", "opened the team — goal: ship"},
+		{"held", "(held for \"writer\" until it joins)", "", "(held for \"writer\" until it joins)"},
+		{"delivered", "(delivered 2 held message(s) to writer)", "", "(delivered 2 held message(s) to writer)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			line := stamp + tc.body
+			plain := formatChannelLine(line, width, false)
+			want := fmt.Sprintf("12:34:56  %-*s  %s", width, tc.role, tc.want)
+			if plain != want {
+				t.Errorf("plain line = %q, want %q", plain, want)
+			}
+			color := formatChannelLine(line, width, true)
+			if got := sgr.ReplaceAllString(color, ""); got != plain {
+				t.Errorf("visible coloured text = %q, plain = %q", got, plain)
+			}
+			if tc.role == "" {
+				if !strings.Contains(color, "\x1b[2m"+tc.body) {
+					t.Errorf("system note is not dim: %q", color)
+				}
+			} else if !strings.Contains(color, fmt.Sprintf("\x1b[%dm%s", roleColor(tc.role), tc.role)) {
+				t.Errorf("missing role colour for %q: %q", tc.role, color)
+			}
+		})
+	}
+}
+
+func TestChunkEvictsOldest(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	r := Run{Run: "eviction"}
+	if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pending := map[string][]pendingMsg{}
+	chunks := map[string]*chunkReasm{}
+	for i := 0; i <= maxReasmMsgs; i++ {
+		frame := fmt.Sprintf("chunk msg-%d 0 2 %s", i, b64("note qa design "))
+		drainLine(r, nil, pending, chunks, frame)
+		if i == 0 {
+			// Make the first arrival older even on clocks with coarse resolution.
+			time.Sleep(time.Millisecond)
+		}
+	}
+	if len(chunks) != maxReasmMsgs || chunks["msg-0"] != nil {
+		t.Fatal("oldest unfinished message was not evicted at the in-flight limit")
+	}
+	log, err := os.ReadFile(channelPath(r))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), "msg-0") {
+		t.Errorf("channel did not identify the evicted message: %s", log)
+	}
+}
+
+func TestDrainContinuesAfterDeliveryFailure(t *testing.T) {
+	previousDelay := deliverDelayDur
+	deliverDelayDur = 0 // the fake Rex has no TUI to wait for
+	t.Cleanup(func() { deliverDelayDur = previousDelay })
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	r := Run{Run: "delivery"}
+	if err := os.MkdirAll(filepath.Join(runDir(r.Run), "inbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const rex = `#!/bin/sh
+printf '%s %s %s\n' "$1" "$3" "$4" >> "$DELIVERY_LOG"
+case "$1/$3" in
+	send/closed|send-key/no-enter) echo 'pane unavailable' >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "rex"), []byte(rex), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(dir, "calls")
+	t.Setenv("DELIVERY_LOG", calls)
+	t.Setenv("PATH", dir)
+	members := []Member{
+		{Role: "qa", Block: "sender"},
+		{Role: "first", Block: "closed"},
+		{Role: "second", Block: "no-enter"},
+		{Role: "third", Block: "open"},
+	}
+	pending := map[string][]pendingMsg{}
+	chunks := map[string]*chunkReasm{}
+	members = drainLine(r, members, pending, chunks, "say qa all "+b64("still here"))
+	members = drainLine(r, members, pending, chunks, "done qa "+b64("ready"))
+	drainLine(r, members, pending, chunks, "note lead health "+b64("alive"))
+
+	record, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want string
+	for _, message := range []string{"still here", "[done] ready"} {
+		text := "[frens qa → you] " + message + "\n"
+		want += "send closed " + text +
+			"send no-enter " + text + "send-key no-enter enter\n" +
+			"send open " + text + "send-key open enter\n"
+	}
+	if string(record) != want {
+		t.Errorf("delivery attempts after failures:\n%s\nwant:\n%s", record, want)
+	}
+	channel, err := os.ReadFile(channelPath(r))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, block := range []string{"closed", "no-enter"} {
+		if n := strings.Count(string(channel), "(delivery to "+block+" failed: "); n != 2 {
+			t.Errorf("got %d channel failures for %q, want 2: %s", n, block, channel)
+		}
+	}
+	if got := loadNotes(r)["health"].Value; got != "alive" {
+		t.Errorf("next frame was not processed: note = %q", got)
 	}
 }
