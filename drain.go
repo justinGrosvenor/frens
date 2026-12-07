@@ -120,6 +120,12 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 		}
 		from, to, msg := f[1], f[2], unb64(f[3])
 		channelAppend(r, fmt.Sprintf("%s → %s: %s", from, to, msg))
+		if to == "lead" {
+			// The lead is never a typed target, so a message to the PM would
+			// otherwise only scroll past in the channel. Record it in the lead's
+			// inbox so `frens inbox` can surface it as something needing attention.
+			inboxAppend(r, "lead", from, msg)
+		}
 		targets := resolveTargets(r, members, to, from)
 		if len(targets) == 0 && to != "all" && to != "lead" {
 			// The named role is not on the team yet — hold the message and flush
@@ -176,10 +182,41 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 		}
 		saveRoster(r, members)
 		channelAppend(r, fmt.Sprintf("[done:%s] %s", role, summary))
+		inboxAppend(r, "lead", role, "done: "+summary)
 		for _, t := range resolveTargets(r, members, "all", role) {
 			deliver(r, t[1], harnessFor(members, t[0]), role, "[done] "+summary)
 		}
 		fmt.Printf("· done %s: %s\n", role, oneline(summary))
+	case "status":
+		// A fren raising or clearing its hand (frens blocked / frens working).
+		// The hub is the single writer of roster status; a blocked status is also
+		// surfaced to the lead's inbox so the PM sees the raise-hand, not just the
+		// roster colour.
+		if len(f) < 3 {
+			return members
+		}
+		role, state := f[1], f[2]
+		reason := ""
+		if len(f) >= 4 {
+			reason = unb64(f[3])
+		}
+		for i := range members {
+			if members[i].Role == role {
+				members[i].Status = state
+			}
+		}
+		saveRoster(r, members)
+		if state == "blocked" {
+			note := "blocked"
+			if reason != "" {
+				note += ": " + reason
+			}
+			channelAppend(r, role+" is "+note)
+			inboxAppend(r, "lead", role, note)
+		} else {
+			channelAppend(r, fmt.Sprintf("%s is %s", role, state))
+		}
+		fmt.Printf("· status %s %s\n", role, state)
 	default:
 		fmt.Printf("· ignored: %s\n", line)
 	}

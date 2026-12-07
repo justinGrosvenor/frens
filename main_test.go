@@ -715,3 +715,26 @@ func TestSubmitDelay(t *testing.T) {
 		t.Errorf("submitDelay(codex, huge, base) = %v, want cap %v", got, maxSubmitDelay)
 	}
 }
+
+func TestWaitMatch(t *testing.T) {
+	cases := []struct {
+		kinds []string
+		line  string
+		want  bool
+	}{
+		{[]string{"done"}, "[done:parser] shipped v3", true},
+		{[]string{"done"}, "parser → all: still working", false},
+		{[]string{"lead"}, "parser → lead: need a decision", true},
+		{[]string{"lead"}, "parser → all: fyi", false},
+		{[]string{"blocked"}, "parser is blocked: waiting on schema", true},
+		{[]string{"blocked"}, "parser is working", false},
+		{[]string{"done", "lead", "blocked"}, "qa → lead: ping", true},
+		{[]string{"done", "lead", "blocked"}, "qa noted schema: v3", false},
+		{[]string{"any"}, "literally anything", true},
+	}
+	for _, tc := range cases {
+		if got := waitMatch(tc.kinds, tc.line); got != tc.want {
+			t.Errorf("waitMatch(%v, %q) = %v, want %v", tc.kinds, tc.line, got, tc.want)
+		}
+	}
+}

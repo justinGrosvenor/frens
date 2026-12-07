@@ -52,6 +52,10 @@ handle=$(frens put sample.json)                  # store a payload (reads stdin 
 frens get "$handle" > copy.json                  # write the original bytes to stdout
 frens roster                                     # who's who + their panes
 frens done "parser handles v1-v3"                # a fren marks its slice complete
+frens blocked "waiting on the schema decision"   # a fren raises its hand (roster -> blocked, pings the lead)
+frens working                                    # clear a blocked status back to working
+frens inbox                                      # PM: unread escalations / dones / blockers (default: lead)
+frens wait --for done,lead,blocked               # PM: block until an event needs you (--timeout SEC)
 frens end                                        # close the team tab (keeps the log)
 frens runs                                       # list runs (current marked *); frens rm <id> deletes one
 ```
@@ -80,6 +84,24 @@ inside a fren `frens say`/`log`/`done` need no flags. A fren's own name resolves
 `FRENS_ME` first, then `$REX_BLOCK` matched against the roster (the pane it is
 running in), then falls back to `lead` — so a fren that lost its env still routes
 the way its pane does.
+
+### The attention loop
+
+The hub never types into the PM's own pane (a delivery there would clobber what
+the PM is typing), so the PM reads the channel rather than being interrupted.
+Three commands keep that from meaning "poll and hope":
+
+- A fren that gets stuck runs `frens blocked "<why>"` — the hub sets its roster
+  status to `blocked` (the roster colours it) and records the reason in the
+  lead's inbox. `frens working` clears it again.
+- `frens inbox` prints the caller's unread events — for the PM (the default
+  reader, `lead`) that's every `frens say lead`, every `done`, and every
+  `blocked`, each shown once: a per-reader cursor advances on read, so the next
+  call shows only what's new. `--who <role>` reads another role's inbox, `--peek`
+  shows without advancing.
+- `frens wait --for done,lead,blocked [--timeout SEC]` blocks until a matching
+  event lands on the channel, then prints it and exits (exit 3 on timeout) — the
+  PM's poll loop as a single awaitable call. `--for any` matches any new line.
 
 ## Worked example
 

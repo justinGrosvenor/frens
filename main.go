@@ -602,6 +602,10 @@ var usage = map[string]string{
 	"add":     "frens add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief TEXT] [--cwd DIR] [--split left|right|up|down] [--ratio N] [--account ID] [--model ID] [--host HOST] [--run ID]",
 	"say":     "frens say <role|all|lead> <message...> [--from WHO] [--run ID]   (quote the message)",
 	"done":    "frens done <summary...> [--run ID]",
+	"blocked": "frens blocked [why...] [--run ID]   (raise your hand: set status to blocked + notify lead)",
+	"working": "frens working [--run ID]   (clear a blocked status back to working)",
+	"inbox":   "frens inbox [--who ROLE] [--peek] [--run ID]   (your unread escalations/dones/blockers; default lead)",
+	"wait":    "frens wait [--for done,lead,blocked|any] [--timeout SEC] [--run ID]   (block until a matching event)",
 	"note":    "frens note <key> <value...> [--run ID]   (key matches [A-Za-z0-9_-])",
 	"recall":  "frens recall [key] [--run ID]",
 	"put":     "frens put [file] [--run ID]   (reads stdin when no file given)",
@@ -614,7 +618,7 @@ var usage = map[string]string{
 	"runs":    "frens runs",
 }
 
-var order = []string{"fork", "init", "add", "say", "done", "note", "recall", "put", "get", "log", "channel", "roster", "end", "rm", "runs"}
+var order = []string{"fork", "init", "add", "say", "done", "blocked", "working", "note", "recall", "put", "get", "log", "channel", "roster", "inbox", "wait", "end", "rm", "runs"}
 
 func printAllUsage() {
 	fmt.Println("frens — agent teams for Rex")
@@ -666,6 +670,10 @@ func main() {
 		cmdSay(args)
 	case "done":
 		cmdDone(args)
+	case "blocked":
+		cmdBlocked(args)
+	case "working":
+		cmdWorking(args)
 	case "note":
 		cmdNote(args)
 	case "recall":
@@ -680,6 +688,10 @@ func main() {
 		cmdChannel(args)
 	case "roster":
 		cmdRoster(args)
+	case "inbox":
+		cmdInbox(args)
+	case "wait":
+		cmdWait(args)
 	case "end":
 		cmdEnd(args)
 	case "rm":
