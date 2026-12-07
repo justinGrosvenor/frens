@@ -67,6 +67,12 @@ commands the model runs, so without it a Codex fren's `FRENS_ME` never reaches
 `frens say` and the fren reports itself as `lead`. (This is Codex-specific —
 Claude Code runs shell tools with the inherited env already.)
 
+Before spawning a Claude Code fren, `add` pre-accepts its cwd's folder-trust
+gate in `~/.claude.json` (`.projects["<abs cwd>"].hasTrustDialogAccepted`), so
+the fren doesn't stall on the "trust this folder?" dialog that
+`--dangerously-skip-permissions` does not reliably clear. It's best effort: a
+missing or unreadable config is left untouched, and only that one key changes.
+
 Teammates get `FRENS_ME` / `FRENS_RUN` / `FRENS_HUB_BLOCK` in their env, so
 inside a fren `frens say`/`log`/`done` need no flags. A fren's own name resolves
 `FRENS_ME` first, then `$REX_BLOCK` matched against the roster (the pane it is
@@ -154,4 +160,6 @@ host-local lock, so concurrent frens don't corrupt the single-writer stream;
 cross-host serialization waits on remote placement (a planned flag — the coms
 are already host-agnostic). Message framing is base64 over the PTY: a frame over
 ~900 bytes is refused rather than silently truncated, until payload chunking
-lands (planned).
+lands (planned) — but a fren's launch brief rides a file, not a frame, so briefs
+have no length limit. A message addressed to a role that hasn't joined yet is
+held and delivered when it joins, rather than dropped.

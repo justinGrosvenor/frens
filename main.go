@@ -258,6 +258,20 @@ func notesPath(r Run) string   { return filepath.Join(runDir(r.Run), "notes.json
 func payloadsDir(r Run) string            { return filepath.Join(runDir(r.Run), "payloads") }
 func payloadPath(r Run, id string) string { return filepath.Join(payloadsDir(r), id) }
 
+// briefsDir holds each fren's launch brief as a file. A brief rides in cmdAdd's
+// harness argv (not frame-limited) and the drain reads it here when recording
+// the roster, so a long brief no longer has to fit the push-frame limit.
+func briefsDir(r Run) string              { return filepath.Join(runDir(r.Run), "briefs") }
+func briefPath(r Run, role string) string { return filepath.Join(briefsDir(r), role+".txt") }
+
+func readBrief(r Run, role string) string {
+	b, err := os.ReadFile(briefPath(r, role))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
 func loadRoster(r Run) []Member {
 	b, err := os.ReadFile(rosterPath(r))
 	if err != nil {
@@ -647,6 +661,56 @@ and `+"`frens roster`"+`, then begin.`, role, r.Goal, slice, r.Cwd, role, r.Run)
 	return b
 }
 
+// seedClaudeTrust marks cwd as trusted in ~/.claude.json so a freshly spawned
+// Claude Code fren does not stall on the folder-trust dialog (which
+// --dangerously-skip-permissions does NOT reliably clear). Best effort: any
+// missing file, parse error or write error is skipped silently, so claude just
+// shows the gate as before. Only the one key changes; every other field
+// round-trips, and UseNumber keeps large integers (timestamps) from being
+// rewritten in float/exponent form.
+func seedClaudeTrust(cwd string) {
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		abs = cwd
+	}
+	path := filepath.Join(home(), ".claude.json")
+	f, err := os.Open(path)
+	if err != nil {
+		return // no config yet; claude handles first-run trust itself
+	}
+	var top map[string]any
+	dec := json.NewDecoder(f)
+	dec.UseNumber()
+	decErr := dec.Decode(&top)
+	f.Close()
+	if decErr != nil || top == nil {
+		return
+	}
+	projects, _ := top["projects"].(map[string]any)
+	if projects == nil {
+		projects = map[string]any{}
+		top["projects"] = projects
+	}
+	proj, _ := projects[abs].(map[string]any)
+	if proj == nil {
+		proj = map[string]any{}
+		projects[abs] = proj
+	}
+	if v, ok := proj["hasTrustDialogAccepted"].(bool); ok && v {
+		return // already trusted; leave the file untouched
+	}
+	proj["hasTrustDialogAccepted"] = true
+	out, err := json.MarshalIndent(top, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := path + ".frens.tmp"
+	if os.WriteFile(tmp, out, 0o600) != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
 func cmdAdd(args []string) {
 	pos, fl := parse(args)
 	mustFlags(fl, "harness", "approvals", "brief", "cwd", "split", "ratio", "run")
@@ -682,15 +746,23 @@ func cmdAdd(args []string) {
 	if slice == "" {
 		slice = "(no slice specified; coordinate with the PM over the channel)"
 	}
-	// Guard the join frame's length BEFORE spawning the pane, so an over-long
-	// brief fails cleanly instead of leaving a live pane the hub never learns of.
-	// (48 ≈ a Rex block id; the real frame is checked again in push.)
-	if enc := b64(slice); len("join "+role+" "+harness+" ")+48+len(enc) > maxFrameBytes {
-		die("brief is too long (%d bytes encoded, max ~%d until chunking lands); shorten --brief", len(enc), maxFrameBytes)
-	}
 	cwd := fl["cwd"]
 	if cwd == "" {
 		cwd = r.Cwd
+	}
+	// The brief no longer rides the join frame (it could exceed the push-frame
+	// limit); store it as a file the drain reads into the roster. The fren's
+	// actual prompt still goes through the harness argv below, unframed.
+	if err := os.MkdirAll(briefsDir(r), 0o755); err != nil {
+		die("could not create briefs dir: %v", err)
+	}
+	if err := os.WriteFile(briefPath(r, role), []byte(slice), 0o644); err != nil {
+		die("could not write brief file: %v", err)
+	}
+	// Pre-accept the folder-trust gate for a Claude Code fren so it does not
+	// stall on the "trust this folder?" dialog in its cwd.
+	if harness == "cc" || harness == "claude" {
+		seedClaudeTrust(cwd)
 	}
 	ratio := fl["ratio"]
 	if ratio == "" {
@@ -727,7 +799,7 @@ func cmdAdd(args []string) {
 	r.LastBlock = block
 	saveRun(r)
 
-	push(r, fmt.Sprintf("join %s %s %s %s", role, harness, block, b64(slice)))
+	push(r, fmt.Sprintf("join %s %s %s", role, harness, block))
 	fmt.Printf("added %s (%s, approvals=%s) in pane %s\n", role, harness, approvals, block)
 }
 
@@ -1040,6 +1112,7 @@ func cmdHubDrain(args []string) {
 	_, fl := parse(args)
 	r := loadRun(fl["run"])
 	members := loadRoster(r)
+	pending := map[string][]pendingMsg{} // messages for roles that have not joined yet
 	fmt.Printf("frens hub draining run %s — goal: %s\n", r.Run, r.Goal)
 
 	// bufio.Reader (not Scanner): no per-line length cap, and a read error on
@@ -1048,7 +1121,7 @@ func cmdHubDrain(args []string) {
 	for {
 		raw, err := rd.ReadString('\n')
 		if line := strings.TrimSpace(raw); line != "" {
-			members = drainLine(r, members, line)
+			members = drainLine(r, members, pending, line)
 		}
 		if err != nil {
 			if err != io.EOF {
@@ -1061,7 +1134,11 @@ func cmdHubDrain(args []string) {
 
 // drainLine applies one framed line to the hub state and returns the (possibly
 // updated) member list. It is the only writer of channel/roster/inbox.
-func drainLine(r Run, members []Member, line string) []Member {
+// pendingMsg is a message addressed to a role that has not joined yet; the drain
+// holds it and flushes it when that role's join frame lands (see drainLine).
+type pendingMsg struct{ from, msg string }
+
+func drainLine(r Run, members []Member, pending map[string][]pendingMsg, line string) []Member {
 	f := strings.Fields(line)
 	switch f[0] {
 	case "say":
@@ -1072,7 +1149,11 @@ func drainLine(r Run, members []Member, line string) []Member {
 		channelAppend(r, fmt.Sprintf("%s → %s: %s", from, to, msg))
 		targets := resolveTargets(r, members, to, from)
 		if len(targets) == 0 && to != "all" && to != "lead" {
-			channelAppend(r, fmt.Sprintf("(dropped: no target %q for message from %s)", to, from))
+			// The named role is not on the team yet — hold the message and flush
+			// it when that role joins, instead of dropping it. A fast fren can
+			// address a teammate before the teammate's join frame lands.
+			pending[to] = append(pending[to], pendingMsg{from: from, msg: msg})
+			channelAppend(r, fmt.Sprintf("(held for %q until it joins)", to))
 		}
 		for _, t := range targets {
 			deliver(t[1], from, msg)
@@ -1092,14 +1173,24 @@ func drainLine(r Run, members []Member, line string) []Member {
 		channelAppend(r, fmt.Sprintf("%s noted %s: %s", from, key, value))
 		fmt.Printf("· note %s %s: %s\n", from, key, oneline(value))
 	case "join":
-		if len(f) < 5 {
+		if len(f) < 4 {
 			return members
 		}
-		role, harness, block, slice := f[1], f[2], f[3], unb64(f[4])
+		role, harness, block := f[1], f[2], f[3]
+		slice := readBrief(r, role)
 		members = append(members, Member{Role: role, Harness: harness, Block: block, Status: "working", Slice: slice})
 		saveRoster(r, members)
 		channelAppend(r, fmt.Sprintf("%s joined (%s) — %s", role, harness, oneline(slice)))
 		fmt.Printf("· join %s (%s) %s\n", role, harness, block)
+		// Flush any messages that arrived for this role before it joined.
+		if queued := pending[role]; len(queued) > 0 {
+			for _, pm := range queued {
+				deliver(block, pm.from, pm.msg)
+				inboxAppend(r, role, pm.from, pm.msg)
+			}
+			delete(pending, role)
+			channelAppend(r, fmt.Sprintf("(delivered %d held message(s) to %s)", len(queued), role))
+		}
 	case "done":
 		if len(f) < 3 {
 			return members

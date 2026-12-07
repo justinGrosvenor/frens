@@ -278,3 +278,80 @@ func TestBriefingTeamNotes(t *testing.T) {
 		}
 	}
 }
+
+// seedClaudeTrust marks the fren's cwd trusted in ~/.claude.json. It writes the
+// user's real config, so the load-bearing assertion is that it changes ONLY the
+// one key and preserves everything else — including a large integer that a
+// careless float round-trip would rewrite in exponent form.
+func TestSeedClaudeTrust(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	orig := `{"numStartups":5,"bigts":1733000000000,"projects":{"/other":{"hasTrustDialogAccepted":false,"allowedTools":["Bash"]}}}`
+	path := filepath.Join(dir, ".claude.json")
+	if err := os.WriteFile(path, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(dir, "work")
+	seedClaudeTrust(cwd)
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(got)
+	if !strings.Contains(s, cwd) {
+		t.Errorf("cwd key %q missing:\n%s", cwd, s)
+	}
+	if n := strings.Count(s, `"hasTrustDialogAccepted": true`); n != 1 {
+		t.Errorf("want exactly one trusted project (the cwd), got %d:\n%s", n, s)
+	}
+	// Existing data must survive untouched, and the big integer must not be
+	// rewritten as a float/exponent.
+	for _, want := range []string{`"hasTrustDialogAccepted": false`, "/other", "allowedTools", "1733000000000", "numStartups"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("seedClaudeTrust dropped or altered %q:\n%s", want, s)
+		}
+	}
+	// Idempotent, and a missing config is a silent no-op (no panic, no file).
+	seedClaudeTrust(cwd)
+	t.Setenv("HOME", t.TempDir())
+	seedClaudeTrust(cwd)
+}
+
+// A brief is stored as a file, not pushed through a frame, so it can exceed the
+// push-frame limit.
+func TestBriefRoundTrip(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	r := Run{Run: "brief-rt"}
+	if err := os.MkdirAll(briefsDir(r), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("spec ", 400) + "end" // ~2 KB, well over maxFrameBytes
+	if len(long) <= maxFrameBytes {
+		t.Fatalf("test brief should exceed the frame limit, is %d", len(long))
+	}
+	if err := os.WriteFile(briefPath(r, "dev"), []byte(long), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if gotBrief := readBrief(r, "dev"); gotBrief != long {
+		t.Errorf("brief round-trip mismatch: got %d bytes, want %d", len(gotBrief), len(long))
+	}
+	if gotBrief := readBrief(r, "missing"); gotBrief != "" {
+		t.Errorf("missing brief should read empty, got %q", gotBrief)
+	}
+}
+
+// A message addressed to a role that has not joined yet is held in the pending
+// map (to be flushed on join), not dropped.
+func TestDrainHoldsMessageForUnjoinedRole(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	r := Run{Run: "hold"}
+	if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pending := map[string][]pendingMsg{}
+	drainLine(r, nil, pending, "say alice bob "+b64("ping"))
+	if len(pending["bob"]) != 1 || pending["bob"][0].from != "alice" || pending["bob"][0].msg != "ping" {
+		t.Fatalf("message to an unjoined role was not held: %+v", pending)
+	}
+}
