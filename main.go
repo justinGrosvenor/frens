@@ -1010,9 +1010,11 @@ func cmdGet(args []string) {
 // ---- hub-drain: the single-writer coordinator ------------------------------
 
 // resolveTargets returns the {role, block} pairs a message addressed to `to`
-// (from `from`) should be delivered to. "all" reaches every other member AND
-// the lead (unless the lead is the sender); "lead" reaches the PM; anything
-// else is a single named role (empty if unknown).
+// (from `from`) should be delivered to. The lead is NEVER a typed target: it
+// reads the channel log (channelAppend runs before any delivery), so typing a
+// delivery into the PM's own interactive pane would clobber its input. "all"
+// reaches every other member; "lead" yields no targets; anything else is a
+// single named role (empty if unknown).
 func resolveTargets(r Run, members []Member, to, from string) [][2]string {
 	var out [][2]string // {role, block}
 	switch to {
@@ -1022,13 +1024,8 @@ func resolveTargets(r Run, members []Member, to, from string) [][2]string {
 				out = append(out, [2]string{m.Role, m.Block})
 			}
 		}
-		if from != "lead" && r.LeadBlock != "" {
-			out = append(out, [2]string{"lead", r.LeadBlock})
-		}
 	case "lead":
-		if r.LeadBlock != "" {
-			out = append(out, [2]string{"lead", r.LeadBlock})
-		}
+		// No targets: the lead reads the channel log; it is not typed into.
 	default:
 		for _, m := range members {
 			if m.Role == to {
@@ -1074,7 +1071,7 @@ func drainLine(r Run, members []Member, line string) []Member {
 		from, to, msg := f[1], f[2], unb64(f[3])
 		channelAppend(r, fmt.Sprintf("%s → %s: %s", from, to, msg))
 		targets := resolveTargets(r, members, to, from)
-		if len(targets) == 0 && to != "all" {
+		if len(targets) == 0 && to != "all" && to != "lead" {
 			channelAppend(r, fmt.Sprintf("(dropped: no target %q for message from %s)", to, from))
 		}
 		for _, t := range targets {

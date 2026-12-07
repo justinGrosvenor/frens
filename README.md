@@ -90,9 +90,9 @@ frens say all "tests owns main_test.go, docs owns README.md, stay off each other
 frens log       # watch progress land
 frens roster    # who is on the team, and the pane each one is in
 
-# 4. a fren reports when its slice is green. it arrives in the lead's pane as
-#    [frens tests -> you] go build ./... and go test ./... passed
-#    and in the channel; the fren then runs `frens done "..."`
+# 4. after the tests fren runs `frens done "go test ./... passed"`, the PM sees
+#    [done:tests] go test ./... passed
+frens log --tail 5
 
 # 5. close the tab once the work is integrated (the channel log is kept)
 frens end
@@ -119,6 +119,9 @@ along.
 
 - **The hub owns team coordination.** One drain process in the team tab writes
   the channel, roster, notes board, and inboxes. Teammates reach the hub over Rex.
+- **The lead reads the channel.** The hub never types into the PM's terminal.
+  Messages (including `frens say lead`) and completion reports appear in the
+  Channel pane and in `frens log`, so the PM can keep typing uninterrupted.
 - **Frens are block-id endpoints.** A fren *pushes*
   a framed line into the hub's intake pane with `rex send`; the hub folds it in
   and *delivers* by typing into each target pane. Rex routes `send` to any pane

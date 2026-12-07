@@ -58,27 +58,27 @@ func TestPayloadID(t *testing.T) {
 func TestResolveTargets(t *testing.T) {
 	run := Run{LeadBlock: "block-lead"}
 	members := []Member{
-		{Role: "docs", Block: "block-docs"},
+		{Role: "builder", Block: "block-builder"},
 		{Role: "tests", Block: "block-tests"},
-		{Role: "review", Block: "block-review"},
 	}
 	for _, tc := range []struct {
 		name, to, from string
 		want           [][2]string
 	}{
-		// "all" from a member reaches every OTHER member AND the lead.
-		{"all-from-member", "all", "tests",
-			[][2]string{{"docs", "block-docs"}, {"review", "block-review"}, {"lead", "block-lead"}}},
-		// "all" from the lead reaches every member and not the lead itself.
+		{"all-from-member", "all", "builder", [][2]string{{"tests", "block-tests"}}},
 		{"all-from-lead", "all", "lead",
-			[][2]string{{"docs", "block-docs"}, {"tests", "block-tests"}, {"review", "block-review"}}},
-		{"lead", "lead", "tests", [][2]string{{"lead", "block-lead"}}},
-		{"named", "review", "tests", [][2]string{{"review", "block-review"}}},
-		// an unknown target resolves to nobody (the drain warns on the channel).
-		{"unknown", "nobody", "tests", nil},
+			[][2]string{{"builder", "block-builder"}, {"tests", "block-tests"}}},
+		{"lead", "lead", "builder", nil},
+		{"named", "tests", "builder", [][2]string{{"tests", "block-tests"}}},
+		{"unknown", "ghost", "builder", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := resolveTargets(run, members, tc.to, tc.from)
+			for _, target := range got {
+				if target[1] == run.LeadBlock {
+					t.Errorf("role %q targets the lead's block %q", target[0], target[1])
+				}
+			}
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("targets = %v, want %v", got, tc.want)
 			}
