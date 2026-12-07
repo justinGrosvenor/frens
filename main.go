@@ -34,6 +34,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -267,9 +268,40 @@ func inboxAppend(r Run, role, from, msg string) {
 
 // ---- transport: push a framed line into the hub intake pane ----------------
 
-func push(hubBlock, line string) {
-	rexOut("send", "-b", hubBlock, line)
-	rexOut("send-key", "-b", hubBlock, "enter")
+// maxFrameBytes keeps one pushed line under the PTY canonical-mode line limit
+// (~1024 bytes on macOS, 4096 on Linux). A longer line is truncated by the tty
+// before the drain ever reads it, silently corrupting the base64 — so we refuse
+// it loudly until chunking lands (see Status in the README).
+const maxFrameBytes = 900
+
+// withPushLock serializes every pusher on this host into the run's hub pane, so
+// two frens posting at the same moment can't interleave `send`/`send-key` on the
+// single-writer stream (which would merge two frames into one unparseable line).
+// Host-local by design; cross-host pushers are a concern for remote placement,
+// still planned. Best-effort: a lock we can't take never blocks coms.
+func withPushLock(r Run, fn func()) {
+	f, err := os.OpenFile(filepath.Join(runDir(r.Run), "push.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		fn()
+		return
+	}
+	defer f.Close()
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX) != nil {
+		fn()
+		return
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	fn()
+}
+
+func push(r Run, line string) {
+	if len(line) > maxFrameBytes {
+		die("message too long (%d bytes framed, max %d until chunking lands); shorten it", len(line), maxFrameBytes)
+	}
+	withPushLock(r, func() {
+		rexOut("send", "-b", r.HubBlock, line)
+		rexOut("send-key", "-b", r.HubBlock, "enter")
+	})
 }
 
 // deliver types a message into a fren's own pane (its next turn).
@@ -535,6 +567,12 @@ func cmdAdd(args []string) {
 	if slice == "" {
 		slice = "(no slice specified; coordinate with the PM over the channel)"
 	}
+	// Guard the join frame's length BEFORE spawning the pane, so an over-long
+	// brief fails cleanly instead of leaving a live pane the hub never learns of.
+	// (48 ≈ a Rex block id; the real frame is checked again in push.)
+	if enc := b64(slice); len("join "+role+" "+harness+" ")+48+len(enc) > maxFrameBytes {
+		die("brief is too long (%d bytes encoded, max ~%d until chunking lands); shorten --brief", len(enc), maxFrameBytes)
+	}
 	cwd := fl["cwd"]
 	if cwd == "" {
 		cwd = r.Cwd
@@ -574,7 +612,7 @@ func cmdAdd(args []string) {
 	r.LastBlock = block
 	saveRun(r)
 
-	push(r.HubBlock, fmt.Sprintf("join %s %s %s %s", role, harness, block, b64(slice)))
+	push(r, fmt.Sprintf("join %s %s %s %s", role, harness, block, b64(slice)))
 	fmt.Printf("added %s (%s, approvals=%s) in pane %s\n", role, harness, approvals, block)
 }
 
@@ -601,7 +639,7 @@ func cmdSay(args []string) {
 	mustToken("to", to)
 	mustToken("from", from)
 	r := loadRun(fl["run"])
-	push(r.HubBlock, fmt.Sprintf("say %s %s %s", from, to, b64(msg)))
+	push(r, fmt.Sprintf("say %s %s %s", from, to, b64(msg)))
 	fmt.Printf("%s → %s: queued to hub\n", from, to)
 }
 
@@ -617,7 +655,7 @@ func cmdDone(args []string) {
 		me = "lead"
 	}
 	r := loadRun(fl["run"])
-	push(r.HubBlock, fmt.Sprintf("done %s %s", me, b64(summary)))
+	push(r, fmt.Sprintf("done %s %s", me, b64(summary)))
 	fmt.Printf("%s marked done\n", me)
 }
 

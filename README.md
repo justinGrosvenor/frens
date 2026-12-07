@@ -115,7 +115,10 @@ along.
 
 ## Status
 
-Early. The coordination substrate (fork, init/add/say/done/log/roster/end, the
-hub drain, push delivery) works. Remote placement is a planned flag (the coms
-are already host-agnostic). Message framing is base64 over the PTY; very long
-messages should be chunked (planned).
+Early. The coordination substrate (fork, init/add/say/done/log/roster/end/rm,
+the hub drain, push delivery) works. Pushes into the hub are serialized with a
+host-local lock, so concurrent frens don't corrupt the single-writer stream;
+cross-host serialization waits on remote placement (a planned flag — the coms
+are already host-agnostic). Message framing is base64 over the PTY: a frame over
+~900 bytes is refused rather than silently truncated, until payload chunking
+lands (planned).

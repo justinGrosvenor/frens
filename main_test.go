@@ -1,9 +1,15 @@
 package main
 
 import (
+	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestParse(t *testing.T) {
@@ -99,6 +105,52 @@ func TestValidToken(t *testing.T) {
 		if validToken(v) {
 			t.Errorf("validToken(%q) = true, want false", v)
 		}
+	}
+}
+
+func TestMaxFrameBytes(t *testing.T) {
+	// Must stay under the macOS canonical-mode line limit (1024) with headroom.
+	if maxFrameBytes >= 1024 {
+		t.Fatalf("maxFrameBytes = %d, must stay under 1024", maxFrameBytes)
+	}
+}
+
+// TestWithPushLockSerializes proves the lock mutually excludes concurrent
+// pushers: each critical section writes "<N>" in two non-atomic steps, so
+// without serialization the fragments would interleave into something that
+// isn't a clean run of <N> tokens.
+func TestWithPushLockSerializes(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	r := Run{Run: "lock-test"}
+	if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out.txt")
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			withPushLock(r, func() {
+				f, err := os.OpenFile(out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+				if err != nil {
+					return
+				}
+				defer f.Close()
+				f.WriteString("<")
+				time.Sleep(time.Millisecond) // widen the interleave window
+				fmt.Fprintf(f, "%d>", n)
+			})
+		}(i)
+	}
+	wg.Wait()
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^(<[0-9]+>)+$`).Match(b) {
+		t.Errorf("writes interleaved under the lock: %q", b)
 	}
 }
 
