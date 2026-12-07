@@ -126,10 +126,37 @@ func loadDeliverDelay() time.Duration {
 	return d
 }
 
+// maxSubmitDelay caps the length-scaled codex submit delay (see submitDelay) so a
+// pathologically long delivered line can't stall the single-writer drain for long.
+const maxSubmitDelay = 4 * time.Second
+
+// submitDelay is how long deliver waits between sending a message's text to a
+// fren's pane and the enter keystroke that submits it. Claude Code (and opencode/
+// sh) ingest a pasted line fast enough that the base delay suffices. Codex ingests
+// a long paste asynchronously and roughly in proportion to its length: firing
+// enter before the paste settles leaves the text sitting unsubmitted in the
+// composer (bench-confirmed on a live codex pane — a ~600B line fails at 150ms, a
+// ~900B line submits at ~700ms, a ~1800B line at ~1950ms). So for codex the delay
+// scales with the delivered text length (1ms/byte over the base, ~65% margin over
+// the measured curve), capped at maxSubmitDelay. base is the per-process floor
+// (FRENS_DELIVER_DELAY_MS, default 150ms). Pure and length-only, so it is
+// unit-testable without a pane.
+func submitDelay(harness string, textLen int, base time.Duration) time.Duration {
+	if harness != "codex" {
+		return base
+	}
+	d := base + time.Duration(textLen)*time.Millisecond
+	if d > maxSubmitDelay {
+		d = maxSubmitDelay
+	}
+	return d
+}
+
 // deliver types a message into a fren's own pane (its next turn). The delay
-// between the text send and the enter lets the TUI ingest the paste first; see
-// deliverDelayDur. (push() deliberately has no such delay — its target is a line
-// reader, not a TUI.)
+// between the text send and the enter lets the TUI ingest the paste first before
+// the enter submits it; the wait is harness- and length-aware (see submitDelay),
+// because codex eats an enter that races a long paste. (push() deliberately has no
+// such delay — its target is a line reader, not a TUI.)
 //
 // It uses rexTry, never rexOut: a pane that has closed — or that lives on a host
 // the local rex server can't reach (remote placement) — must not take down the
@@ -138,12 +165,13 @@ func loadDeliverDelay() time.Duration {
 // a failed Enter is noted too. deliver never dies and never propagates an error,
 // so one dead endpoint can't brick the team — an all/done broadcast loop keeps
 // going past a bad target.
-func deliver(r Run, block, from, msg string) {
-	if _, err := rexTry("send", "-b", block, fmt.Sprintf("[frens %s → you] %s", from, oneline(msg))); err != nil {
+func deliver(r Run, block, harness, from, msg string) {
+	text := fmt.Sprintf("[frens %s → you] %s", from, oneline(msg))
+	if _, err := rexTry("send", "-b", block, text); err != nil {
 		channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, err))
 		return
 	}
-	time.Sleep(deliverDelayDur)
+	time.Sleep(submitDelay(harness, len(text), deliverDelayDur))
 	if _, err := rexTry("send-key", "-b", block, "enter"); err != nil {
 		channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, err))
 	}

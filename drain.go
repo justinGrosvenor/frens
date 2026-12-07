@@ -39,6 +39,18 @@ func resolveTargets(r Run, members []Member, to, from string) [][2]string {
 	return out
 }
 
+// harnessFor returns the harness of the member with this role, or "" if the role
+// is unknown. deliver uses it to size the submit delay for the target's TUI (see
+// submitDelay); an unknown role falls back to the non-codex base delay.
+func harnessFor(members []Member, role string) string {
+	for _, m := range members {
+		if m.Role == role {
+			return m.Harness
+		}
+	}
+	return ""
+}
+
 func cmdHubDrain(args []string) {
 	_, fl := parse(args)
 	r := loadRun(fl["run"])
@@ -117,7 +129,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 			channelAppend(r, fmt.Sprintf("(held for %q until it joins)", to))
 		}
 		for _, t := range targets {
-			deliver(r, t[1], from, msg)
+			deliver(r, t[1], harnessFor(members, t[0]), from, msg)
 			inboxAppend(r, t[0], from, msg)
 		}
 		fmt.Printf("· say %s→%s: %s\n", from, to, oneline(msg))
@@ -146,7 +158,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 		// Flush any messages that arrived for this role before it joined.
 		if queued := pending[role]; len(queued) > 0 {
 			for _, pm := range queued {
-				deliver(r, block, pm.from, pm.msg)
+				deliver(r, block, harness, pm.from, pm.msg)
 				inboxAppend(r, role, pm.from, pm.msg)
 			}
 			delete(pending, role)
@@ -165,7 +177,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 		saveRoster(r, members)
 		channelAppend(r, fmt.Sprintf("[done:%s] %s", role, summary))
 		for _, t := range resolveTargets(r, members, "all", role) {
-			deliver(r, t[1], role, "[done] "+summary)
+			deliver(r, t[1], harnessFor(members, t[0]), role, "[done] "+summary)
 		}
 		fmt.Printf("· done %s: %s\n", role, oneline(summary))
 	default:

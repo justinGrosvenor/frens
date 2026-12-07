@@ -684,3 +684,34 @@ esac
 		t.Errorf("next frame was not processed: note = %q", got)
 	}
 }
+
+func TestSubmitDelay(t *testing.T) {
+	base := 150 * time.Millisecond
+	// Non-codex harnesses always get the base delay, whatever the length — they
+	// ingest a pasted line fast enough that scaling is unneeded.
+	for _, h := range []string{"cc", "claude", "opencode", "sh", ""} {
+		if got := submitDelay(h, 5000, base); got != base {
+			t.Errorf("submitDelay(%q, 5000, base) = %v, want base %v", h, got, base)
+		}
+	}
+	// Codex scales 1ms/byte over the base, because it eats an enter that races a
+	// long paste (bench-confirmed: ~600B fails at 150ms, ~900B at 700ms is fine).
+	cases := []struct {
+		textLen int
+		want    time.Duration
+	}{
+		{0, base},
+		{600, base + 600*time.Millisecond},
+		{900, base + 900*time.Millisecond},
+		{1800, base + 1800*time.Millisecond},
+	}
+	for _, tc := range cases {
+		if got := submitDelay("codex", tc.textLen, base); got != tc.want {
+			t.Errorf("submitDelay(codex, %d, base) = %v, want %v", tc.textLen, got, tc.want)
+		}
+	}
+	// Capped so a pathologically long delivered line can't stall the drain.
+	if got := submitDelay("codex", 10_000_000, base); got != maxSubmitDelay {
+		t.Errorf("submitDelay(codex, huge, base) = %v, want cap %v", got, maxSubmitDelay)
+	}
+}
