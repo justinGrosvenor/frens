@@ -35,19 +35,70 @@ func TestResolveTargets(t *testing.T) {
 		{Role: "review", Block: "block-review"},
 	}
 	for _, tc := range []struct {
-		to   string
-		want [][2]string
+		name, to, from string
+		want           [][2]string
 	}{
-		{"all", [][2]string{{"docs", "block-docs"}, {"review", "block-review"}}},
-		{"lead", [][2]string{{"lead", "block-lead"}}},
-		{"review", [][2]string{{"review", "block-review"}}},
+		// "all" from a member reaches every OTHER member AND the lead.
+		{"all-from-member", "all", "tests",
+			[][2]string{{"docs", "block-docs"}, {"review", "block-review"}, {"lead", "block-lead"}}},
+		// "all" from the lead reaches every member and not the lead itself.
+		{"all-from-lead", "all", "lead",
+			[][2]string{{"docs", "block-docs"}, {"tests", "block-tests"}, {"review", "block-review"}}},
+		{"lead", "lead", "tests", [][2]string{{"lead", "block-lead"}}},
+		{"named", "review", "tests", [][2]string{{"review", "block-review"}}},
+		// an unknown target resolves to nobody (the drain warns on the channel).
+		{"unknown", "nobody", "tests", nil},
 	} {
-		t.Run(tc.to, func(t *testing.T) {
-			got := resolveTargets(run, members, tc.to, "tests")
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveTargets(run, members, tc.to, tc.from)
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("targets = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseEdgeCases(t *testing.T) {
+	t.Run("equals form", func(t *testing.T) {
+		pos, fl := parse([]string{"role", "--brief=do the thing", "--cwd=/tmp"})
+		if !slices.Equal(pos, []string{"role"}) {
+			t.Errorf("pos = %q, want [role]", pos)
+		}
+		if fl["brief"] != "do the thing" || fl["cwd"] != "/tmp" {
+			t.Errorf("flags = %v", fl)
+		}
+	})
+	t.Run("missing value does not eat the next flag", func(t *testing.T) {
+		_, fl := parse([]string{"--brief", "--harness", "codex"})
+		if fl["brief"] != "" {
+			t.Errorf("brief = %q, want empty", fl["brief"])
+		}
+		if fl["harness"] != "codex" {
+			t.Errorf("harness = %q, want codex", fl["harness"])
+		}
+	})
+	t.Run("end of options", func(t *testing.T) {
+		pos, fl := parse([]string{"--from", "lead", "--", "literal", "--not-a-flag"})
+		if fl["from"] != "lead" {
+			t.Errorf("from = %q, want lead", fl["from"])
+		}
+		if !slices.Equal(pos, []string{"literal", "--not-a-flag"}) {
+			t.Errorf("pos = %q, want [literal --not-a-flag]", pos)
+		}
+	})
+}
+
+func TestValidToken(t *testing.T) {
+	for _, v := range []string{"docs", "tests_v2", "a-b-c", "Role1"} {
+		if !validToken(v) {
+			t.Errorf("validToken(%q) = false, want true", v)
+		}
+	}
+	// empties, whitespace, and anything that could escape the inbox path.
+	for _, v := range []string{"", "has space", "../etc", "a/b", "a.b", "a\tb"} {
+		if validToken(v) {
+			t.Errorf("validToken(%q) = true, want false", v)
+		}
 	}
 }
 

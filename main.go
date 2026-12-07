@@ -10,27 +10,29 @@
 // drain folds it into state and delivers to targets. Only *launching* an agent
 // with an opening briefing is harness-specific (see the harness switch in add).
 //
-// Subcommands:
+// Subcommands (run `frens <cmd> -h` for usage):
 //   fork <left|right|up|down> [prompt]   fork THIS session into a new pane
 //   init "<goal>" [--name N] [--cwd D]   open a team tab (Channel + hub panes)
-//   add <role> [--harness cc|codex|sh] [--brief T] [--cwd D] [--split dir] [--ratio N] [--run ID]
+//   add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief T] ...
 //   say <role|all|lead> "<msg>" [--from W] [--run ID]
 //   done "<summary>" [--run ID]
 //   log [--tail N] [--run ID]
 //   roster [--run ID]
-//   end [--run ID]
-//   runs
+//   end [--run ID]       |  rm <id>  |  runs
 //   hub-drain --run ID                   (internal: the single-writer coordinator)
 package main
 
 import (
 	"bufio"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -50,7 +52,7 @@ func home() string {
 	return h
 }
 
-func root() string      { return filepath.Join(home(), ".frens") }
+func root() string            { return filepath.Join(home(), ".frens") }
 func runDir(id string) string { return filepath.Join(root(), id) }
 func currentPath() string     { return filepath.Join(root(), "current") }
 
@@ -65,6 +67,12 @@ func rexOut(args ...string) string {
 		if msg == "" {
 			msg = strings.TrimSpace(out.String())
 		}
+		if msg == "" {
+			// exec couldn't even start the process (e.g. rex not on PATH):
+			// both buffers are empty, so surface the real error instead of a
+			// blank reason — the most common first-run failure.
+			msg = err.Error()
+		}
 		die("rex %s failed: %s", strings.Join(args, " "), msg)
 	}
 	return out.String()
@@ -76,14 +84,24 @@ type splitOut struct {
 }
 
 func rexSplitJSON(args ...string) splitOut {
+	raw := rexOut(args...)
 	var o splitOut
-	if err := json.Unmarshal([]byte(rexOut(args...)), &o); err != nil {
-		die("parsing rex json: %v", err)
+	if err := json.Unmarshal([]byte(raw), &o); err != nil {
+		die("parsing rex json (%v): %s", err, strings.TrimSpace(raw))
 	}
 	return o
 }
 
-func b64(s string) string  { return base64.StdEncoding.EncodeToString([]byte(s)) }
+// firstBlock returns o.BlockIDs[0] or dies with a clear message — rex can
+// return valid JSON with an empty block_ids array, which would otherwise panic.
+func firstBlock(o splitOut, what string) string {
+	if len(o.BlockIDs) == 0 {
+		die("rex returned no block id for %s", what)
+	}
+	return o.BlockIDs[0]
+}
+
+func b64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 func unb64(s string) string {
 	b, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
@@ -94,8 +112,10 @@ func unb64(s string) string {
 
 func env(k string) string { return os.Getenv(k) }
 
-// parse splits args into positionals and --key value flags. Names in bools are
-// treated as valueless (set to "true").
+// parse splits args into positionals and flags. It understands `--key value`,
+// `--key=value`, bool flags (named in bools, set to "true"), and a bare `--`
+// end-of-options marker after which everything is positional. A `--key` whose
+// next arg is itself a `--flag` takes no value (empty) instead of swallowing it.
 func parse(args []string, bools ...string) ([]string, map[string]string) {
 	bset := map[string]bool{}
 	for _, b := range bools {
@@ -103,25 +123,48 @@ func parse(args []string, bools ...string) ([]string, map[string]string) {
 	}
 	var pos []string
 	fl := map[string]string{}
+	endOpts := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if strings.HasPrefix(a, "--") {
-			k := a[2:]
-			if bset[k] {
-				fl[k] = "true"
-				continue
-			}
-			if i+1 < len(args) {
-				fl[k] = args[i+1]
-				i++
-			} else {
-				fl[k] = ""
-			}
-		} else {
+		if endOpts || !strings.HasPrefix(a, "--") {
 			pos = append(pos, a)
+			continue
+		}
+		if a == "--" {
+			endOpts = true
+			continue
+		}
+		k := a[2:]
+		if eq := strings.IndexByte(k, '='); eq >= 0 {
+			fl[k[:eq]] = k[eq+1:]
+			continue
+		}
+		if bset[k] {
+			fl[k] = "true"
+			continue
+		}
+		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+			fl[k] = args[i+1]
+			i++
+		} else {
+			fl[k] = ""
 		}
 	}
 	return pos, fl
+}
+
+// mustFlags dies on any flag key not in allowed — so a typo like --breif fails
+// loudly instead of silently dropping the value.
+func mustFlags(fl map[string]string, allowed ...string) {
+	ok := map[string]bool{}
+	for _, a := range allowed {
+		ok[a] = true
+	}
+	for k := range fl {
+		if !ok[k] {
+			die("unknown flag --%s", k)
+		}
+	}
 }
 
 // ---- run state -------------------------------------------------------------
@@ -188,18 +231,24 @@ func loadRoster(r Run) []Member {
 		return nil
 	}
 	var m []Member
-	_ = json.Unmarshal(b, &m)
+	if err := json.Unmarshal(b, &m); err != nil {
+		fmt.Fprintf(os.Stderr, "frens: roster.json for %s is corrupt (%v); starting empty\n", r.Run, err)
+		return nil
+	}
 	return m
 }
 
 func saveRoster(r Run, m []Member) {
 	b, _ := json.MarshalIndent(m, "", "  ")
-	_ = os.WriteFile(rosterPath(r), b, 0o644)
+	if err := os.WriteFile(rosterPath(r), b, 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "frens: writing roster.json failed: %v\n", err)
+	}
 }
 
 func channelAppend(r Run, line string) {
 	f, err := os.OpenFile(channelPath(r), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "frens: channel append failed: %v\n", err)
 		return
 	}
 	defer f.Close()
@@ -233,9 +282,25 @@ func oneline(s string) string {
 	return strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r", " "), "\n", " ⏎ "))
 }
 
+// validToken reports whether v is a safe single token: non-empty and only
+// [A-Za-z0-9_-]. This keeps roles out of filesystem paths (no `/` or `..`) and
+// off the wire protocol (no spaces).
+func validToken(v string) bool {
+	if v == "" {
+		return false
+	}
+	for _, c := range v {
+		if c == '-' || c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func mustToken(name, v string) {
-	if v == "" || strings.ContainsAny(v, " \t\n") {
-		die("%s must be a single word with no spaces (got %q)", name, v)
+	if !validToken(v) {
+		die("%s must match [A-Za-z0-9_-] (got %q)", name, v)
 	}
 }
 
@@ -249,7 +314,7 @@ var forkDirs = map[string]string{
 func cmdFork(args []string) {
 	pos, _ := parse(args)
 	if len(pos) == 0 {
-		die("usage: frens fork <left|right|up|down> [prompt...]")
+		die("usage: %s", usage["fork"])
 	}
 	placement, ok := forkDirs[strings.ToLower(pos[0])]
 	if !ok {
@@ -277,7 +342,9 @@ func cmdFork(args []string) {
 				Argv0 string `json:"argv0"`
 			} `json:"foreground"`
 		}
-		_ = json.Unmarshal([]byte(rexOut("block", "call", "-b", me, "process")), &p)
+		if err := json.Unmarshal([]byte(rexOut("block", "call", "-b", me, "process")), &p); err != nil {
+			die("could not read this pane's process: %v", err)
+		}
 		switch p.Foreground.Argv0 {
 		case "codex":
 			agent, cmd, how = "codex", []string{"codex", "fork", "--last"}, "most recent in cwd (--last)"
@@ -306,7 +373,9 @@ func cmdFork(args []string) {
 // ---- init ------------------------------------------------------------------
 
 func genID() string {
-	return fmt.Sprintf("%s-%04x", time.Now().Format("0102-1504"), time.Now().UnixNano()&0xffff)
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s-%x", time.Now().Format("0102-1504"), b)
 }
 
 func selfBin() string {
@@ -318,8 +387,9 @@ func selfBin() string {
 
 func cmdInit(args []string) {
 	pos, fl := parse(args)
+	mustFlags(fl, "name", "cwd")
 	if len(pos) == 0 {
-		die("usage: frens init \"<goal>\" [--name N] [--cwd D]")
+		die("usage: %s", usage["init"])
 	}
 	goal := pos[0]
 	cwd := fl["cwd"]
@@ -328,6 +398,9 @@ func cmdInit(args []string) {
 	}
 	id := genID()
 	dir := runDir(id)
+	if _, err := os.Stat(dir); err == nil {
+		die("run dir %s already exists; retry", dir)
+	}
 	if err := os.MkdirAll(filepath.Join(dir, "inbox"), 0o755); err != nil {
 		die("mkdir run dir: %v", err)
 	}
@@ -346,12 +419,12 @@ func cmdInit(args []string) {
 	win := rexSplitJSON("window", "new", name, "-c", cwd, "--json", "--",
 		"tail", "-n", "+1", "-F", channelPath(r))
 	r.Window = win.WindowID
-	r.ChannelBlock = win.BlockIDs[0]
+	r.ChannelBlock = firstBlock(win, "channel pane")
 
 	hub := rexSplitJSON("split", "-b", r.ChannelBlock, "--split=below", "--ratio", "28",
 		"-c", cwd, "--label", "hub", "--json", "--",
 		selfBin(), "hub-drain", "--run", id)
-	r.HubBlock = hub.BlockIDs[0]
+	r.HubBlock = firstBlock(hub, "hub pane")
 	r.LeadBlock = env("REX_BLOCK")
 
 	saveRun(r)
@@ -363,7 +436,7 @@ func cmdInit(args []string) {
 	fmt.Printf("goal:    %s\n", goal)
 	fmt.Printf("tab:     %s  (Channel %s, hub %s)\n", r.Window, r.ChannelBlock, r.HubBlock)
 	fmt.Printf("lead:    %s\n", r.LeadBlock)
-	fmt.Println("next: frens add <role> --harness cc --brief \"<slice>\"  for each teammate")
+	fmt.Println("next: frens add <role> --brief \"<slice>\"  for each teammate")
 }
 
 // ---- add -------------------------------------------------------------------
@@ -412,24 +485,32 @@ Shared goal: %s
 
 YOUR SLICE: %s
 
+You are working in: %s  — stay in this directory.
+
 Coms (the `+"`frens`"+` CLI is on PATH; you are FRENS_ME=%s in run %s, so no flags needed):
   frens log                        read the shared channel — do this first
-  frens roster                     see teammates + the lead
-  frens say <role|all|lead> "msg"  message a teammate / everyone / the lead
-  frens done "summary"             when your slice is complete
-Messages from teammates arrive in your input prefixed "[frens X → you]".
-Work only your slice, coordinate boundaries over the channel, and post progress
-and blockers so the PM and the user can follow. Start by running `+"`frens log`"+` and
-`+"`frens roster`"+`, then begin.`, role, r.Goal, slice, role, r.Run)
+  frens roster                     teammates + the lead (may be sparse until others are added)
+  frens say <role|all|lead> "msg"  message a teammate / everyone / the lead (quote the message)
+  frens done "summary"             when your slice is complete AND you have verified it
+
+Messages from a teammate or the PM arrive in your input prefixed "[frens X → you]";
+treat each as a request or reply and answer over `+"`frens say`"+`. A line starting
+"[done] …" means that teammate finished. Work only your slice, coordinate shared
+boundaries on the channel, and post progress and blockers. Start with `+"`frens log`"+`
+and `+"`frens roster`"+`, then begin.`, role, r.Goal, slice, r.Cwd, role, r.Run)
 }
 
 func cmdAdd(args []string) {
 	pos, fl := parse(args)
+	mustFlags(fl, "harness", "approvals", "brief", "cwd", "split", "ratio", "run")
 	if len(pos) == 0 {
-		die("usage: frens add <role> [--harness cc|codex|sh] [--brief T] ...")
+		die("usage: %s", usage["add"])
 	}
 	role := pos[0]
 	mustToken("role", role)
+	if role == "all" || role == "lead" {
+		die("role %q is reserved (it is a routing word); pick another name", role)
+	}
 	r := loadRun(fl["run"])
 	for _, m := range loadRoster(r) {
 		if m.Role == role {
@@ -469,7 +550,11 @@ func cmdAdd(args []string) {
 		anchor = r.LastBlock
 	}
 	if fl["split"] != "" {
-		dir = fl["split"]
+		d, ok := forkDirs[strings.ToLower(fl["split"])]
+		if !ok {
+			die("unknown --split %q (left|right|up|down)", fl["split"])
+		}
+		dir = d
 	}
 
 	launch, err := launchArgv(harness, approvals, briefing(r, role, slice))
@@ -485,7 +570,7 @@ func cmdAdd(args []string) {
 		"--json", "--"}
 	sa = append(sa, launch...)
 	o := rexSplitJSON(sa...)
-	block := o.BlockIDs[0]
+	block := firstBlock(o, "fren pane")
 	r.LastBlock = block
 	saveRun(r)
 
@@ -497,11 +582,15 @@ func cmdAdd(args []string) {
 
 func cmdSay(args []string) {
 	pos, fl := parse(args)
+	mustFlags(fl, "from", "run")
 	if len(pos) < 2 {
-		die("usage: frens say <role|all|lead> \"<msg>\" [--from W]")
+		die("usage: %s", usage["say"])
 	}
 	to := pos[0]
-	msg := strings.Join(pos[1:], " ")
+	msg := strings.TrimSpace(strings.Join(pos[1:], " "))
+	if msg == "" {
+		die("message is empty")
+	}
 	from := fl["from"]
 	if from == "" {
 		from = env("FRENS_ME")
@@ -518,8 +607,9 @@ func cmdSay(args []string) {
 
 func cmdDone(args []string) {
 	pos, fl := parse(args)
+	mustFlags(fl, "run")
 	if len(pos) == 0 {
-		die("usage: frens done \"<summary>\"")
+		die("usage: %s", usage["done"])
 	}
 	summary := strings.Join(pos, " ")
 	me := env("FRENS_ME")
@@ -531,21 +621,33 @@ func cmdDone(args []string) {
 	fmt.Printf("%s marked done\n", me)
 }
 
-// ---- log / roster / end / runs --------------------------------------------
+// ---- log / roster / end / rm / runs ---------------------------------------
 
 func cmdLog(args []string) {
 	_, fl := parse(args)
+	mustFlags(fl, "tail", "run")
 	r := loadRun(fl["run"])
 	b, err := os.ReadFile(channelPath(r))
-	if err != nil {
+	if err != nil || len(b) == 0 {
 		fmt.Println("(channel empty)")
 		return
 	}
-	fmt.Print(string(b))
+	lines := strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	if t := fl["tail"]; t != "" {
+		n, err := strconv.Atoi(t)
+		if err != nil || n < 1 {
+			die("--tail wants a positive integer (got %q)", t)
+		}
+		if n < len(lines) {
+			lines = lines[len(lines)-n:]
+		}
+	}
+	fmt.Println(strings.Join(lines, "\n"))
 }
 
 func cmdRoster(args []string) {
 	_, fl := parse(args)
+	mustFlags(fl, "run")
 	r := loadRun(fl["run"])
 	fmt.Printf("run:  %s\ngoal: %s\ntab:  %s  channel:%s  hub:%s  lead:%s\n",
 		r.Run, r.Goal, r.Window, r.ChannelBlock, r.HubBlock, r.LeadBlock)
@@ -554,13 +656,15 @@ func cmdRoster(args []string) {
 		fmt.Println("(no teammates yet)")
 		return
 	}
+	fmt.Printf("  %-12s %-7s %-8s %s\n", "ROLE", "HARNESS", "STATUS", "PANE")
 	for _, x := range m {
-		fmt.Printf("  %-12s %-6s %-8s %s\n     slice: %s\n", x.Role, x.Harness, x.Status, x.Block, oneline(x.Slice))
+		fmt.Printf("  %-12s %-7s %-8s %s\n     slice: %s\n", x.Role, x.Harness, x.Status, x.Block, oneline(x.Slice))
 	}
 }
 
 func cmdEnd(args []string) {
 	_, fl := parse(args)
+	mustFlags(fl, "run")
 	r := loadRun(fl["run"])
 	if r.Window != "" {
 		rexOut("window", "close", r.Window)
@@ -568,7 +672,33 @@ func cmdEnd(args []string) {
 	if b, err := os.ReadFile(currentPath()); err == nil && strings.TrimSpace(string(b)) == r.Run {
 		_ = os.Remove(currentPath())
 	}
-	fmt.Printf("closed team tab for run %s (log kept at %s)\n", r.Run, channelPath(r))
+	fmt.Printf("closed team tab for run %s\n", r.Run)
+	fmt.Printf("  re-read its log:  frens log --run %s\n", r.Run)
+	fmt.Printf("  delete it:        frens rm %s\n", r.Run)
+}
+
+func cmdRm(args []string) {
+	pos, _ := parse(args)
+	if len(pos) == 0 {
+		die("usage: %s", usage["rm"])
+	}
+	id := pos[0]
+	d := runDir(id)
+	b, err := os.ReadFile(filepath.Join(d, "run.json"))
+	if err != nil {
+		die("no such run %q", id)
+	}
+	var r Run
+	if json.Unmarshal(b, &r) == nil && r.Window != "" {
+		_ = exec.Command("rex", "window", "close", r.Window).Run() // best effort
+	}
+	if err := os.RemoveAll(d); err != nil {
+		die("rm run: %v", err)
+	}
+	if cur, err := os.ReadFile(currentPath()); err == nil && strings.TrimSpace(string(cur)) == id {
+		_ = os.Remove(currentPath())
+	}
+	fmt.Printf("removed run %s\n", id)
 }
 
 func cmdRuns(args []string) {
@@ -603,6 +733,10 @@ func cmdRuns(args []string) {
 
 // ---- hub-drain: the single-writer coordinator ------------------------------
 
+// resolveTargets returns the {role, block} pairs a message addressed to `to`
+// (from `from`) should be delivered to. "all" reaches every other member AND
+// the lead (unless the lead is the sender); "lead" reaches the PM; anything
+// else is a single named role (empty if unknown).
 func resolveTargets(r Run, members []Member, to, from string) [][2]string {
 	var out [][2]string // {role, block}
 	switch to {
@@ -611,6 +745,9 @@ func resolveTargets(r Run, members []Member, to, from string) [][2]string {
 			if m.Role != from {
 				out = append(out, [2]string{m.Role, m.Block})
 			}
+		}
+		if from != "lead" && r.LeadBlock != "" {
+			out = append(out, [2]string{"lead", r.LeadBlock})
 		}
 	case "lead":
 		if r.LeadBlock != "" {
@@ -632,69 +769,131 @@ func cmdHubDrain(args []string) {
 	members := loadRoster(r)
 	fmt.Printf("frens hub draining run %s — goal: %s\n", r.Run, r.Goal)
 
-	sc := bufio.NewScanner(os.Stdin)
-	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	// bufio.Reader (not Scanner): no per-line length cap, and a read error on
+	// one line does not have to kill the single writer for the whole team.
+	rd := bufio.NewReader(os.Stdin)
+	for {
+		raw, err := rd.ReadString('\n')
+		if line := strings.TrimSpace(raw); line != "" {
+			members = drainLine(r, members, line)
 		}
-		f := strings.Fields(line)
-		switch f[0] {
-		case "say":
-			if len(f) < 4 {
-				continue
+		if err != nil {
+			if err != io.EOF {
+				fmt.Fprintf(os.Stderr, "frens hub-drain: stdin read error: %v\n", err)
 			}
-			from, to, msg := f[1], f[2], unb64(f[3])
-			channelAppend(r, fmt.Sprintf("%s → %s: %s", from, to, msg))
-			for _, t := range resolveTargets(r, members, to, from) {
-				deliver(t[1], from, msg)
-				inboxAppend(r, t[0], from, msg)
-			}
-			fmt.Printf("· say %s→%s: %s\n", from, to, oneline(msg))
-		case "join":
-			if len(f) < 5 {
-				continue
-			}
-			role, harness, block, slice := f[1], f[2], f[3], unb64(f[4])
-			members = append(members, Member{Role: role, Harness: harness, Block: block, Status: "working", Slice: slice})
-			saveRoster(r, members)
-			channelAppend(r, fmt.Sprintf("%s joined (%s) — %s", role, harness, oneline(slice)))
-			fmt.Printf("· join %s (%s) %s\n", role, harness, block)
-		case "done":
-			if len(f) < 3 {
-				continue
-			}
-			role, summary := f[1], unb64(f[2])
-			for i := range members {
-				if members[i].Role == role {
-					members[i].Status = "done"
-				}
-			}
-			saveRoster(r, members)
-			channelAppend(r, fmt.Sprintf("[done:%s] %s", role, summary))
-			for _, t := range resolveTargets(r, members, "all", role) {
-				deliver(t[1], role, "[done] "+summary)
-			}
-			if r.LeadBlock != "" {
-				deliver(r.LeadBlock, role, "[done] "+summary)
-			}
-			fmt.Printf("· done %s: %s\n", role, oneline(summary))
-		default:
-			fmt.Printf("· ignored: %s\n", line)
+			return
 		}
 	}
 }
 
+// drainLine applies one framed line to the hub state and returns the (possibly
+// updated) member list. It is the only writer of channel/roster/inbox.
+func drainLine(r Run, members []Member, line string) []Member {
+	f := strings.Fields(line)
+	switch f[0] {
+	case "say":
+		if len(f) < 4 {
+			return members
+		}
+		from, to, msg := f[1], f[2], unb64(f[3])
+		channelAppend(r, fmt.Sprintf("%s → %s: %s", from, to, msg))
+		targets := resolveTargets(r, members, to, from)
+		if len(targets) == 0 && to != "all" {
+			channelAppend(r, fmt.Sprintf("(dropped: no target %q for message from %s)", to, from))
+		}
+		for _, t := range targets {
+			deliver(t[1], from, msg)
+			inboxAppend(r, t[0], from, msg)
+		}
+		fmt.Printf("· say %s→%s: %s\n", from, to, oneline(msg))
+	case "join":
+		if len(f) < 5 {
+			return members
+		}
+		role, harness, block, slice := f[1], f[2], f[3], unb64(f[4])
+		members = append(members, Member{Role: role, Harness: harness, Block: block, Status: "working", Slice: slice})
+		saveRoster(r, members)
+		channelAppend(r, fmt.Sprintf("%s joined (%s) — %s", role, harness, oneline(slice)))
+		fmt.Printf("· join %s (%s) %s\n", role, harness, block)
+	case "done":
+		if len(f) < 3 {
+			return members
+		}
+		role, summary := f[1], unb64(f[2])
+		for i := range members {
+			if members[i].Role == role {
+				members[i].Status = "done"
+			}
+		}
+		saveRoster(r, members)
+		channelAppend(r, fmt.Sprintf("[done:%s] %s", role, summary))
+		for _, t := range resolveTargets(r, members, "all", role) {
+			deliver(t[1], role, "[done] "+summary)
+		}
+		fmt.Printf("· done %s: %s\n", role, oneline(summary))
+	default:
+		fmt.Printf("· ignored: %s\n", line)
+	}
+	return members
+}
+
 // ---- main ------------------------------------------------------------------
+
+var usage = map[string]string{
+	"fork":   "frens fork <left|right|up|down> [prompt...]",
+	"init":   "frens init \"<goal>\" [--name NAME] [--cwd DIR]",
+	"add":    "frens add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief TEXT] [--cwd DIR] [--split left|right|up|down] [--ratio N] [--run ID]",
+	"say":    "frens say <role|all|lead> <message...> [--from WHO] [--run ID]   (quote the message)",
+	"done":   "frens done <summary...> [--run ID]",
+	"log":    "frens log [--tail N] [--run ID]",
+	"roster": "frens roster [--run ID]",
+	"end":    "frens end [--run ID]",
+	"rm":     "frens rm <run-id>",
+	"runs":   "frens runs",
+}
+
+var order = []string{"fork", "init", "add", "say", "done", "log", "roster", "end", "rm", "runs"}
+
+func printAllUsage() {
+	fmt.Println("frens — agent teams for Rex")
+	for _, c := range order {
+		fmt.Printf("  %s\n", usage[c])
+	}
+	fmt.Println("run `frens <cmd> -h` for one command")
+}
+
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			return true
+		}
+		if a == "--" {
+			break
+		}
+	}
+	return false
+}
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("usage: frens <fork|init|add|say|done|log|roster|end|runs> ...")
+		printAllUsage()
 		os.Exit(2)
 	}
+	sub := os.Args[1]
 	args := os.Args[2:]
-	switch os.Args[1] {
+
+	if sub == "-h" || sub == "--help" || sub == "help" {
+		printAllUsage()
+		return
+	}
+	// Answer `frens <cmd> -h` BEFORE dispatch, so asking for help can never run
+	// a real, side-effectful command (e.g. `frens add -h` must not spawn a fren).
+	if u, ok := usage[sub]; ok && hasHelpFlag(args) {
+		fmt.Printf("usage: %s\n", u)
+		return
+	}
+
+	switch sub {
 	case "fork":
 		cmdFork(args)
 	case "init":
@@ -711,13 +910,13 @@ func main() {
 		cmdRoster(args)
 	case "end":
 		cmdEnd(args)
+	case "rm":
+		cmdRm(args)
 	case "runs":
 		cmdRuns(args)
 	case "hub-drain":
 		cmdHubDrain(args)
-	case "-h", "--help", "help":
-		fmt.Println("frens — agent teams for Rex. subcommands: fork init add say done log roster end runs")
 	default:
-		die("unknown subcommand %q", os.Args[1])
+		die("unknown subcommand %q (run `frens -h`)", sub)
 	}
 }

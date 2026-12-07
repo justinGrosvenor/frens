@@ -41,13 +41,18 @@ frens fork left|right|up|down [prompt]
 frens init "ship the import pipeline"            # opens a team tab (Channel + hub panes)
 frens add parser  --harness cc    --brief "..."  # spawn a teammate pane, briefed on its slice
 frens add writer  --harness codex --brief "..."
-#   --harness cc|codex|opencode|sh    --approvals auto (default, non-blocking) | manual
+#   --harness cc|claude|codex|opencode|sh   --approvals auto (default) | manual
 frens say parser  "the schema moved to v3"       # message a teammate (or: all | lead)
-frens log                                        # the shared channel
+frens log                                        # the shared channel  (--tail N for the last N)
 frens roster                                     # who's who + their panes
 frens done "parser handles v1-v3"                # a fren marks its slice complete
 frens end                                        # close the team tab (keeps the log)
+frens runs                                       # list runs (current marked *); frens rm <id> deletes one
 ```
+
+`--approvals auto` (the default) launches each fren with no permission prompts,
+so the team runs unattended; `--approvals manual` keeps the harness's normal
+in-pane approvals.
 
 Teammates get `FRENS_ME` / `FRENS_RUN` / `FRENS_HUB_BLOCK` in their env, so
 inside a fren `frens say`/`log`/`done` need no flags.
