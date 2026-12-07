@@ -197,8 +197,8 @@ func TestLaunchArgv(t *testing.T) {
 	}{
 		{"claude", "auto", []string{"claude", "--dangerously-skip-permissions", "BRIEF"}, false},
 		{"cc", "manual", []string{"claude", "BRIEF"}, false},
-		{"codex", "auto", []string{"codex", "--ask-for-approval", "never", "--sandbox", "danger-full-access", "BRIEF"}, false},
-		{"codex", "manual", []string{"codex", "BRIEF"}, false},
+		{"codex", "auto", []string{"codex", "-c", "shell_environment_policy.inherit=all", "--ask-for-approval", "never", "--sandbox", "danger-full-access", "BRIEF"}, false},
+		{"codex", "manual", []string{"codex", "-c", "shell_environment_policy.inherit=all", "BRIEF"}, false},
 		{"opencode", "auto", []string{"opencode", "run", "--auto", "BRIEF"}, false},
 		{"opencode", "manual", []string{"opencode", "--prompt", "BRIEF"}, false},
 		{"sh", "auto", []string{"bash"}, false},

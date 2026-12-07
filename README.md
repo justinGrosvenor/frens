@@ -58,8 +58,14 @@ frens runs                                       # list runs (current marked *);
 so the team runs unattended; `--approvals manual` keeps the harness's normal
 in-pane approvals. Under `auto`, Claude Code frens get
 `--dangerously-skip-permissions` and Codex frens run `--sandbox
-danger-full-access` — Codex's lighter `workspace-write` sandbox walls off the Rex
-socket and the fren's env, so a sandboxed Codex fren can't reach the coms at all.
+danger-full-access` — Codex's lighter `workspace-write` sandbox walls the fren
+off from the Rex socket, so a sandboxed Codex fren can't reach the coms at all.
+
+Codex frens also launch with `-c shell_environment_policy.inherit=all` (both
+modes). Codex's default policy does not pass the parent env into the shell
+commands the model runs, so without it a Codex fren's `FRENS_ME` never reaches
+`frens say` and the fren reports itself as `lead`. (This is Codex-specific —
+Claude Code runs shell tools with the inherited env already.)
 
 Teammates get `FRENS_ME` / `FRENS_RUN` / `FRENS_HUB_BLOCK` in their env, so
 inside a fren `frens say`/`log`/`done` need no flags. A fren's own name resolves

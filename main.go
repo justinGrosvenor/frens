@@ -577,13 +577,19 @@ func launchArgv(harness, approvals, brief string) ([]string, error) {
 		}
 		return append(a, brief), nil
 	case "codex":
-		a := []string{"codex"}
+		// -c shell_environment_policy.inherit=all: codex's default policy does NOT
+		// pass the parent process env into model-generated shell commands, so a
+		// fren's FRENS_ME/FRENS_RUN never reach `frens say`/`done`/`note` and it
+		// misidentifies itself (resolveFrom falls through to "lead"). inherit=all
+		// propagates them, and our FRENS_*/REX_* vars don't match codex's default
+		// secret excludes. In both modes — identity is independent of approvals.
+		a := []string{"codex", "-c", "shell_environment_policy.inherit=all"}
 		if approvals == "auto" {
-			// danger-full-access, NOT workspace-write: workspace-write sandboxes
-			// the fren away from the Rex unix socket (so `frens say`/`done` can't
-			// reach the hub) and from the pane env (so FRENS_ME is lost and the
-			// fren misidentifies itself). danger-full-access is codex's parity of
-			// claude's --dangerously-skip-permissions for an unattended, trusted fren.
+			// danger-full-access, NOT workspace-write: workspace-write sandboxes the
+			// fren away from the Rex unix socket, so `frens say`/`done` can't reach
+			// the hub at all. It does not govern env inheritance (that is the policy
+			// above). danger-full-access is codex's parity of claude's
+			// --dangerously-skip-permissions for an unattended, trusted fren.
 			a = append(a, "--ask-for-approval", "never", "--sandbox", "danger-full-access")
 		}
 		return append(a, brief), nil
