@@ -56,10 +56,16 @@ frens runs                                       # list runs (current marked *);
 
 `--approvals auto` (the default) launches each fren with no permission prompts,
 so the team runs unattended; `--approvals manual` keeps the harness's normal
-in-pane approvals.
+in-pane approvals. Under `auto`, Claude Code frens get
+`--dangerously-skip-permissions` and Codex frens run `--sandbox
+danger-full-access` — Codex's lighter `workspace-write` sandbox walls off the Rex
+socket and the fren's env, so a sandboxed Codex fren can't reach the coms at all.
 
 Teammates get `FRENS_ME` / `FRENS_RUN` / `FRENS_HUB_BLOCK` in their env, so
-inside a fren `frens say`/`log`/`done` need no flags.
+inside a fren `frens say`/`log`/`done` need no flags. A fren's own name resolves
+`FRENS_ME` first, then `$REX_BLOCK` matched against the roster (the pane it is
+running in), then falls back to `lead` — so a fren that lost its env still routes
+the way its pane does.
 
 ## Worked example
 
@@ -110,7 +116,10 @@ along.
 - **Frens are block-id endpoints.** A fren *pushes*
   a framed line into the hub's intake pane with `rex send`; the hub folds it in
   and *delivers* by typing into each target pane. Rex routes `send` to any pane
-  on any tailnet host, so local and remote are the same path.
+  on any tailnet host, so local and remote are the same path. Delivery types the
+  message, waits `FRENS_DELIVER_DELAY_MS` (default 150), then presses enter — the
+  pause gives TUIs that debounce paste-style input time to settle, so the enter
+  lands as submit rather than a dropped keystroke.
 - **Harness-agnostic coms.** Typing into a pane is how any interactive agent
   takes its next turn, so the channel works for Claude Code, Codex, or anything
   else. Only *launching* a harness with an opening briefing is agent-specific —

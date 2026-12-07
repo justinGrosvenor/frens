@@ -353,18 +353,47 @@ func withPushLock(r Run, fn func()) {
 }
 
 func push(r Run, line string) {
+	if r.HubBlock == "" {
+		die("no hub block for run %s (corrupt run.json?)", r.Run)
+	}
 	if len(line) > maxFrameBytes {
 		die("message too long (%d bytes framed, max %d until chunking lands); shorten it", len(line), maxFrameBytes)
 	}
 	withPushLock(r, func() {
+		// No ingest delay here (unlike deliver): the hub pane runs `frens
+		// hub-drain`, a line reader over stdin, not a TUI — it has no paste/enter
+		// race and must stay fast, since every frame funnels through it.
 		rexOut("send", "-b", r.HubBlock, line)
 		rexOut("send-key", "-b", r.HubBlock, "enter")
 	})
 }
 
-// deliver types a message into a fren's own pane (its next turn).
+// deliverDelayDur is the pause between sending a message's text to a fren's pane
+// and the enter keystroke that submits it. A TUI harness (claude/codex) ingests a
+// pasted line asynchronously; firing enter too soon can leave the text sitting
+// unsubmitted in the input until a human hits enter. Tunable via
+// FRENS_DELIVER_DELAY_MS (milliseconds, default 150); a non-numeric or negative
+// value falls back to the default. Read once at startup — the hub-drain delivers
+// in a loop and its env is fixed for the life of the process.
+var deliverDelayDur = loadDeliverDelay()
+
+func loadDeliverDelay() time.Duration {
+	d := 150 * time.Millisecond
+	if v := env("FRENS_DELIVER_DELAY_MS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			d = time.Duration(n) * time.Millisecond
+		}
+	}
+	return d
+}
+
+// deliver types a message into a fren's own pane (its next turn). The delay
+// between the text send and the enter lets the TUI ingest the paste first; see
+// deliverDelayDur. (push() deliberately has no such delay — its target is a line
+// reader, not a TUI.)
 func deliver(block, from, msg string) {
 	rexOut("send", "-b", block, fmt.Sprintf("[frens %s → you] %s", from, oneline(msg)))
+	time.Sleep(deliverDelayDur)
 	rexOut("send-key", "-b", block, "enter")
 }
 
@@ -550,7 +579,12 @@ func launchArgv(harness, approvals, brief string) ([]string, error) {
 	case "codex":
 		a := []string{"codex"}
 		if approvals == "auto" {
-			a = append(a, "--ask-for-approval", "never", "--sandbox", "workspace-write")
+			// danger-full-access, NOT workspace-write: workspace-write sandboxes
+			// the fren away from the Rex unix socket (so `frens say`/`done` can't
+			// reach the hub) and from the pane env (so FRENS_ME is lost and the
+			// fren misidentifies itself). danger-full-access is codex's parity of
+			// claude's --dangerously-skip-permissions for an unattended, trusted fren.
+			a = append(a, "--ask-for-approval", "never", "--sandbox", "danger-full-access")
 		}
 		return append(a, brief), nil
 	case "opencode":
@@ -693,6 +727,26 @@ func cmdAdd(args []string) {
 
 // ---- say / done ------------------------------------------------------------
 
+// resolveFrom determines a client's own role for the `from`/`by` field of a coms
+// frame. Env alone isn't trusted: a fren launched under a restrictive sandbox can
+// lose FRENS_ME from its pane env yet still keep its pane's $REX_BLOCK, so we fall
+// back to matching that block against the roster. Order: an explicit FRENS_ME
+// wins; else the member whose pane is this block; else "lead" (the PM runs outside
+// the roster). Pure: no I/O, so it's trivially testable.
+func resolveFrom(me, block string, members []Member) string {
+	if me != "" {
+		return me
+	}
+	if block != "" {
+		for _, m := range members {
+			if m.Block == block {
+				return m.Role
+			}
+		}
+	}
+	return "lead"
+}
+
 func cmdSay(args []string) {
 	pos, fl := parse(args)
 	mustFlags(fl, "from", "run")
@@ -704,16 +758,13 @@ func cmdSay(args []string) {
 	if msg == "" {
 		die("message is empty")
 	}
+	r := loadRun(fl["run"])
 	from := fl["from"]
 	if from == "" {
-		from = env("FRENS_ME")
-	}
-	if from == "" {
-		from = "lead"
+		from = resolveFrom(env("FRENS_ME"), env("REX_BLOCK"), loadRoster(r))
 	}
 	mustToken("to", to)
 	mustToken("from", from)
-	r := loadRun(fl["run"])
 	push(r, fmt.Sprintf("say %s %s %s", from, to, b64(msg)))
 	fmt.Printf("%s → %s: queued to hub\n", from, to)
 }
@@ -725,11 +776,8 @@ func cmdDone(args []string) {
 		die("usage: %s", usage["done"])
 	}
 	summary := strings.Join(pos, " ")
-	me := env("FRENS_ME")
-	if me == "" {
-		me = "lead"
-	}
 	r := loadRun(fl["run"])
+	me := resolveFrom(env("FRENS_ME"), env("REX_BLOCK"), loadRoster(r))
 	push(r, fmt.Sprintf("done %s %s", me, b64(summary)))
 	fmt.Printf("%s marked done\n", me)
 }
@@ -861,11 +909,8 @@ func cmdNote(args []string) {
 	if value == "" {
 		die("note value is empty")
 	}
-	from := env("FRENS_ME")
-	if from == "" {
-		from = "lead"
-	}
 	r := loadRun(fl["run"])
+	from := resolveFrom(env("FRENS_ME"), env("REX_BLOCK"), loadRoster(r))
 	push(r, fmt.Sprintf("note %s %s %s", from, key, b64(value)))
 	fmt.Printf("%s noted %s\n", from, key)
 }
