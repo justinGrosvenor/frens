@@ -16,11 +16,16 @@ type listEntry struct {
 	HeadRefOid  string `json:"headRefOid"`
 }
 
-// readyPRs lists the open PRs carrying the queue label, oldest-first. It returns identity
-// fields only; the full State for a PR is read separately by readState, immediately before
-// each decision, so it is never stale.
+// readyPRs lists the open PRs carrying the queue label AND targeting the configured base,
+// oldest-first. The --base filter is a hardening, not a nicety: gh pr merge honors each PR's
+// OWN target branch and upToDate is computed against cfg.Base, so a labeled PR targeting a
+// different base would otherwise be evaluated against the wrong base and could merge into the
+// wrong branch. Filtering here aligns selection, up-to-dateness, and the merge to one base.
+// It returns identity fields only; the full State for a PR is read separately by readState,
+// immediately before each decision, so it is never stale.
 func (p *processor) readyPRs() ([]prInput, error) {
 	out, err := p.run.run("gh", "pr", "list",
+		"--base", p.cfg.Base,
 		"--label", p.cfg.Label, "--state", "open",
 		"--json", "number,createdAt,headRefName,headRefOid",
 		"--jq", "sort_by(.createdAt)")
@@ -110,40 +115,44 @@ func mapMergeable(status string) Mergeable {
 // prView is the subset of `gh pr view --json` output the processor reads.
 type prView struct {
 	HeadRefOid        string        `json:"headRefOid"`
+	BaseRefName       string        `json:"baseRefName"`
 	MergeStateStatus  string        `json:"mergeStateStatus"`
 	StatusCheckRollup []rollupEntry `json:"statusCheckRollup"`
 }
 
 // readState builds the pure State for one PR from a FRESH read, and returns the current head
-// SHA alongside it. The SHA-binding rule lives here: Check is read for whatever head the PR
-// has right now, and UpToDate is computed from git merge-base against the live base tip, never
-// a cached or stale value. Attempts is tracked by the caller (keyed to the head SHA), not read
-// from GitHub.
-func (p *processor) readState(pr prInput) (State, string, error) {
+// SHA and the PR's current target base alongside it. The SHA-binding rule lives here: Check is
+// read for whatever head the PR has right now, and UpToDate is computed from git merge-base
+// against the live base tip, never a cached or stale value. The base ref is returned so the
+// caller can detect a PR retargeted off cfg.Base AFTER it was listed (readyPRs filters by base,
+// but a PR can be retargeted in the window between listing and this read) and defer it without
+// touching the label. Attempts is tracked by the caller (keyed to the head SHA), not read from
+// GitHub.
+func (p *processor) readState(pr prInput) (State, string, string, error) {
 	n := strconv.Itoa(pr.Number)
 	// Make the base tip and the PR head available locally for merge-base.
 	if _, err := p.run.run("git", "fetch", "--quiet", "origin", p.cfg.Base, pr.HeadRefName); err != nil {
-		return State{}, "", err
+		return State{}, "", "", err
 	}
-	out, err := p.run.run("gh", "pr", "view", n, "--json", "headRefOid,mergeStateStatus,statusCheckRollup")
+	out, err := p.run.run("gh", "pr", "view", n, "--json", "headRefOid,baseRefName,mergeStateStatus,statusCheckRollup")
 	if err != nil {
-		return State{}, "", err
+		return State{}, "", "", err
 	}
 	var v prView
 	if err := json.Unmarshal([]byte(out), &v); err != nil {
-		return State{}, "", fmt.Errorf("pr #%d: parse view: %w", pr.Number, err)
+		return State{}, "", "", fmt.Errorf("pr #%d: parse view: %w", pr.Number, err)
 	}
 	headSHA := v.HeadRefOid
 	utd, err := p.upToDate(headSHA)
 	if err != nil {
-		return State{}, "", err
+		return State{}, "", "", err
 	}
 	st := State{
 		Check:     checkStateFor(v.StatusCheckRollup, p.cfg.Check),
 		UpToDate:  utd,
 		Mergeable: mapMergeable(v.MergeStateStatus),
 	}
-	return st, headSHA, nil
+	return st, headSHA, v.BaseRefName, nil
 }
 
 // upToDate reports whether the base tip is an ancestor of the PR head, computed with
@@ -185,6 +194,10 @@ func (p *processor) reRequest(pr prInput, headSHA string) error {
 // merge lands the PR with an ordinary merge commit, pinned to the exact head SHA observed
 // green. --match-head-commit aborts the merge if the head moved; the base-move race is closed
 // by the strict-up-to-date or exclusive-writer prerequisite (see docs/merge-queue.md), not here.
+// gh pr merge merges into the PR's OWN target branch and has no expected-base argument, so the
+// alignment to cfg.Base comes from readyPRs' --base filter plus drivePR's per-round base-ref
+// recheck; a retarget in the small window between that final read and this call is the one
+// residual it cannot catch.
 func (p *processor) merge(pr prInput, headSHA string) error {
 	_, err := p.run.run("gh", "pr", "merge", strconv.Itoa(pr.Number),
 		"--merge", "--delete-branch", "--match-head-commit", headSHA)

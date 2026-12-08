@@ -13,6 +13,7 @@ type fakePR struct {
 	createdAt string
 	headRef   string
 	headSHA   string
+	baseRef   string // target base; empty means the world's base (the common case)
 	merge     string // mergeStateStatus: CLEAN | DIRTY | BLOCKED | BEHIND | UNSTABLE
 	check     CheckState
 	upToDate  bool
@@ -82,8 +83,12 @@ func (w *fakeWorld) viewJSON(pr *fakePR) string {
 	case CheckNone:
 		rollup = "" // no entry for the required check yet
 	}
-	return fmt.Sprintf(`{"headRefOid":%q,"mergeStateStatus":%q,"statusCheckRollup":[%s]}`,
-		pr.headSHA, pr.merge, rollup)
+	baseRef := pr.baseRef
+	if baseRef == "" {
+		baseRef = w.base
+	}
+	return fmt.Sprintf(`{"headRefOid":%q,"baseRefName":%q,"mergeStateStatus":%q,"statusCheckRollup":[%s]}`,
+		pr.headSHA, baseRef, pr.merge, rollup)
 }
 
 func (w *fakeWorld) prByHeadSHA(sha string) *fakePR {

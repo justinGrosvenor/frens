@@ -29,6 +29,7 @@ type outcome int
 const (
 	outcomeMerged outcome = iota
 	outcomeSkipped
+	outcomeDeferred // left in the queue untouched (for example retargeted off base); retry later
 )
 
 // planLive reads live state for each ready PR and prints the action Decide would take,
@@ -45,9 +46,13 @@ func (p *processor) planLive() error {
 		return nil
 	}
 	for i, pr := range prs {
-		st, headSHA, err := p.readState(pr)
+		st, headSHA, baseRef, err := p.readState(pr)
 		if err != nil {
 			return err
+		}
+		if baseRef != p.cfg.Base {
+			fmt.Fprintf(p.out, "PR #%d (%s) -> deferred (targets %s, not base %s)\n", pr.Number, pr.HeadRefName, baseRef, p.cfg.Base)
+			continue
 		}
 		pr.HeadRefOid = headSHA
 		a := Decide(st, Config{Retries: p.cfg.Retries})
@@ -64,21 +69,35 @@ func (p *processor) planLive() error {
 // merged or skipped PR drops out and the next oldest surfaces. It returns the number merged.
 func (p *processor) drain() (int, error) {
 	merged := 0
+	deferred := map[int]bool{}
 	for i := 0; i < defaultMaxDrain; i++ {
 		prs, err := p.readyPRs()
 		if err != nil {
 			return merged, err
 		}
-		if len(prs) == 0 {
+		// Take the oldest ready PR we have not deferred this run. Merged and skipped PRs drop
+		// out of the next listing on their own; a deferred PR (for example retargeted off base)
+		// keeps its label, so we skip it here to avoid reprocessing it in a loop.
+		var next *prInput
+		for j := range prs {
+			if !deferred[prs[j].Number] {
+				next = &prs[j]
+				break
+			}
+		}
+		if next == nil {
 			fmt.Fprintln(p.out, "queue drained: no ready PRs")
 			return merged, nil
 		}
-		oc, err := p.drivePR(prs[0])
+		oc, err := p.drivePR(*next)
 		if err != nil {
 			return merged, err
 		}
-		if oc == outcomeMerged {
+		switch oc {
+		case outcomeMerged:
 			merged++
+		case outcomeDeferred:
+			deferred[next.Number] = true
 		}
 	}
 	return merged, fmt.Errorf("drain exceeded %d iterations; stopping to avoid a loop", defaultMaxDrain)
@@ -92,9 +111,16 @@ func (p *processor) drivePR(pr prInput) (outcome, error) {
 	attempts := 0
 	lastSHA := ""
 	for round := 0; round < defaultMaxRounds; round++ {
-		st, headSHA, err := p.readState(pr)
+		st, headSHA, baseRef, err := p.readState(pr)
 		if err != nil {
 			return 0, err
+		}
+		if baseRef != p.cfg.Base {
+			// Retargeted off the configured base after it was listed. Not the PR's fault and
+			// possibly transient, so leave the label in place and defer; the next run's
+			// base-filtered listing drops it unless it is retargeted back onto the base.
+			fmt.Fprintf(p.out, "PR #%d deferred: targets %s, not base %s (label left in place)\n", pr.Number, baseRef, p.cfg.Base)
+			return outcomeDeferred, nil
 		}
 		if headSHA != lastSHA {
 			attempts = 0
@@ -155,9 +181,12 @@ func (p *processor) drivePR(pr prInput) (outcome, error) {
 func (p *processor) waitCheck(pr prInput, headSHA string) (bool, error) {
 	deadline := p.now().Add(p.cfg.Timeout)
 	for {
-		st, sha, err := p.readState(pr)
+		st, sha, baseRef, err := p.readState(pr)
 		if err != nil {
 			return false, err
+		}
+		if baseRef != p.cfg.Base {
+			return true, nil // retargeted mid-wait: let the main loop re-read and defer
 		}
 		if sha != headSHA {
 			return true, nil // head moved: let the main loop re-decide on fresh state
