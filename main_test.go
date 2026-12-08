@@ -1228,3 +1228,132 @@ func TestMultilineBodyStaysOneLinePerRecord(t *testing.T) {
 		t.Errorf("multiline say inbox record = %q", leadInbox[0])
 	}
 }
+
+func TestStampSecondsOfDay(t *testing.T) {
+	cases := []struct {
+		line string
+		want int
+	}{
+		{"[12:34:56] foo → lead: hi", 12*3600 + 34*60 + 56},
+		{"[00:00:00] midnight", 0},
+		{"[23:59:59] eod", 23*3600 + 59*60 + 59},
+		{"no stamp here", -1},
+		{"[done:coms] not a time", -1}, // ':' not at the stamp positions
+		{"[1a:00:00] bad digits", -1},
+		{"[25:00:00] hour out of range", -1},
+		{"[12:60:00] minute out of range", -1},
+		{"[12:00:61] second out of range", -1},
+	}
+	for _, tc := range cases {
+		if got := stampSecondsOfDay(tc.line); got != tc.want {
+			t.Errorf("stampSecondsOfDay(%q) = %d, want %d", tc.line, got, tc.want)
+		}
+	}
+}
+
+func TestWithinWindow(t *testing.T) {
+	const now = 12*3600 + 0*60 + 5 // 12:00:05
+	cases := []struct {
+		name       string
+		stamp, win int
+		want       bool
+	}{
+		{"2s ago", now - 2, 5, true},
+		{"exactly at window edge", now - 5, 5, true},
+		{"just past the window", now - 6, 5, false},
+		{"right now", now, 5, true},
+		{"future stamp (clock jitter) is not recent", now + 3, 5, false},
+		{"wraps across midnight", 23*3600 + 59*60 + 59, 5, false}, // vs now=12:00:05, far away
+		{"no stamp never recent", -1, 5, false},
+	}
+	for _, tc := range cases {
+		if got := withinWindow(tc.stamp, now, tc.win); got != tc.want {
+			t.Errorf("%s: withinWindow(%d, %d, %d) = %v, want %v", tc.name, tc.stamp, now, tc.win, got, tc.want)
+		}
+	}
+	// Midnight wrap, checked at a now just after midnight.
+	if !withinWindow(23*3600+59*60+59, 2, 5) { // 23:59:59 is 3s before 00:00:02
+		t.Error("withinWindow failed to wrap 23:59:59 into the window at 00:00:02")
+	}
+	if withinWindow(23*3600+59*60+50, 2, 5) { // 23:59:50 is 12s before 00:00:02
+		t.Error("withinWindow wrapped a stamp that is outside the window")
+	}
+}
+
+// recentMatch is the "recent" half of recent-then-wait: it must return the first
+// chronological record within the window that waitMatch accepts for the caller,
+// skip stale (out-of-window) records, and skip the caller's own echo — the
+// lost-wakeup fix must not reintroduce the self-match.
+func TestRecentMatch(t *testing.T) {
+	const now = 12*3600 + 0*60 + 5 // 12:00:05, window 5s => recent is 12:00:00..12:00:05
+	data := []byte(strings.Join([]string{
+		"[11:59:50] state → lead: stale, outside the window",
+		"[12:00:01] [done:other] shipped early",
+		"[12:00:02] state → lead: earliest recent to lead",
+		"[12:00:03] coms → lead: my own echo, must be skipped",
+		"[12:00:04] state → lead: a later recent to lead",
+		"",
+	}, "\n"))
+
+	// Earliest recent match, with the caller's own line skipped.
+	if line, ok := recentMatch(data, []string{"lead"}, "coms", now, 5); !ok || line != "[12:00:02] state → lead: earliest recent to lead" {
+		t.Errorf("recentMatch(--for lead, me=coms) = (%q, %v), want the 12:00:02 line", line, ok)
+	}
+	// A done within the window is caught.
+	if line, ok := recentMatch(data, []string{"done"}, "coms", now, 5); !ok || line != "[12:00:01] [done:other] shipped early" {
+		t.Errorf("recentMatch(--for done) = (%q, %v), want the 12:00:01 done", line, ok)
+	}
+	// The stale 11:59:50 line is the only lead line in a 3s window => no match,
+	// proving an old event can't wake --recent (the window is doing its job).
+	staleOnly := []byte("[11:59:50] state → lead: stale\n[12:00:04] qa noted x: y\n")
+	if line, ok := recentMatch(staleOnly, []string{"lead"}, "coms", now, 5); ok {
+		t.Errorf("recentMatch returned a stale/out-of-window line: %q", line)
+	}
+	// When the only recent match is the caller's own, nothing matches (self-skip).
+	ownOnly := []byte("[12:00:04] coms → lead: just me\n")
+	if line, ok := recentMatch(ownOnly, []string{"lead"}, "coms", now, 5); ok {
+		t.Errorf("recentMatch returned the caller's own recent line: %q", line)
+	}
+	// A different caller DOES see that same line (confirms it's self-exclusion, not
+	// a matcher failure).
+	if _, ok := recentMatch(ownOnly, []string{"lead"}, "state", now, 5); !ok {
+		t.Error("recentMatch excluded a line not authored by the caller")
+	}
+}
+
+// End-to-end of --recent's hit path: an event already in channel.log when wait
+// starts (plain wait would set its offset past it and block to timeout) is caught
+// by the recent-tail scan and printed at once — the recent scan returns before
+// the block loop, so --timeout never fires. Also confirms the caller resolves
+// from FRENS_ME and its own echo would be skipped (the event is another role's).
+func TestCmdWaitRecentCatchesAlreadyLandedEvent(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("FRENS_ME", "coms") // caller is coms; the event below is state's
+	t.Setenv("REX_BLOCK", "")
+	r := Run{Run: "recent"}
+	if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	saveRun(r)
+	channelAppend(r, "state → lead: landed just before wait") // stamped "now"
+
+	output, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStdout := os.Stdout
+	os.Stdout = output
+	cmdWait([]string{"--run", r.Run, "--for", "lead", "--recent", "--timeout", "10"})
+	os.Stdout = oldStdout
+	if err := output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(output.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(raw); !strings.Contains(got, "state → lead: landed just before wait") {
+		t.Errorf("wait --recent did not print the already-landed event; got %q", got)
+	}
+}
