@@ -1,0 +1,12 @@
+{
+  "name": "frens-marketplace",
+  "description": "PM skills for running agent teams in Rex.",
+  "owner": { "name": "justinGrosvenor" },
+  "plugins": [
+    {
+      "name": "frens",
+      "source": "./plugins/frens",
+      "description": "Run a team of agent panes in Rex with the frens CLI."
+    }
+  ]
+}
