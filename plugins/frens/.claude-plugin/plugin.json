@@ -1,0 +1,6 @@
+{
+  "name": "frens",
+  "version": "0.1.0",
+  "author": { "name": "justinGrosvenor" },
+  "description": "Coordinate a team of live agent panes in Rex with the frens CLI."
+}
