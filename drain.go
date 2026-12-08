@@ -91,7 +91,7 @@ func cmdHubDrain(args []string) {
 
 	fmt.Println(paint(fmt.Sprintf("frens hub — %s", r.Run), color, 1))
 	if r.Goal != "" {
-		fmt.Println(dim("goal: "+oneline(r.Goal), color))
+		fmt.Println(dim("goal: "+clipSummary(r.Goal), color))
 	}
 	hubDisplay = func(stamped string) {
 		// Width tracks the live roster so columns align as roles join, exactly like

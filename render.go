@@ -36,8 +36,11 @@ func cmdRoster(args []string) {
 	_, fl := parse(args)
 	mustFlags(fl, "run")
 	r := loadRun(fl["run"])
-	fmt.Printf("run:  %s\ngoal: %s\ntab:  %s  channel:%s  hub:%s  lead:%s\n",
-		r.Run, r.Goal, r.Window, r.ChannelBlock, r.HubBlock, r.LeadBlock)
+	panes := "feed:" + r.HubBlock
+	if r.ChannelBlock != r.HubBlock {
+		panes = "channel:" + r.ChannelBlock + "  hub:" + r.HubBlock
+	}
+	fmt.Printf("run:  %s\ngoal: %s\ntab:  %s  %s  lead:%s\n", r.Run, r.Goal, r.Window, panes, r.LeadBlock)
 	m := loadRoster(r)
 	if len(m) == 0 {
 		fmt.Println("(no teammates yet)")
@@ -172,6 +175,16 @@ func splitActor(body string) (actor, rest string) {
 	return body, ""
 }
 
+// clipSummary folds whitespace, including the newline markers stored by oneline.
+func clipSummary(s string) string {
+	line := strings.Join(strings.Fields(strings.ReplaceAll(s, " ⏎ ", " ")), " ")
+	chars := []rune(line)
+	if len(chars) <= 100 {
+		return line
+	}
+	return strings.TrimRight(string(chars[:99]), " ") + "…"
+}
+
 // formatChannelLine renders ONE raw channel.log line as a coloured, aligned
 // console row. It is PURE: the result depends only on (line, width, color) — no
 // env, no I/O — so qa can assert it with color=false (plain, no escapes) and
@@ -221,7 +234,12 @@ func formatChannelLine(line string, width int, color bool) string {
 		return left + roleCol(role, width, color) + paint("✓ done", color, 1, 32) + "  " + summary
 
 	case strings.HasPrefix(body, "lead opened the team"):
-		return left + roleCol("lead", width, color) + strings.TrimPrefix(body, "lead ")
+		message := strings.TrimPrefix(body, "lead ")
+		const prefix = "opened the team — goal: "
+		if goal, ok := strings.CutPrefix(message, prefix); ok {
+			message = prefix + clipSummary(goal)
+		}
+		return left + roleCol("lead", width, color) + message
 
 	case strings.HasPrefix(rest, " → "):
 		// A say: rest = " → <to>: <msg>". Split on the FIRST ": " so a message
@@ -235,7 +253,11 @@ func formatChannelLine(line string, width int, color bool) string {
 
 	case strings.HasPrefix(rest, " joined ("):
 		// A join: rest = " joined (<harness>) — <slice>".
-		return left + roleCol(actor, width, color) + dim("joined ", color) + strings.TrimPrefix(rest, " joined ")
+		detail := strings.TrimPrefix(rest, " joined ")
+		if harness, slice, ok := strings.Cut(detail, ") — "); ok {
+			detail = harness + ") — " + clipSummary(slice)
+		}
+		return left + roleCol(actor, width, color) + dim("joined ", color) + detail
 
 	case strings.HasPrefix(rest, " noted "):
 		// A note: rest = " noted <key>: <value>".
@@ -275,7 +297,7 @@ func statusTag(status string, color bool) string {
 func renderChannelHeader(r Run, members []Member, width int, color bool) {
 	fmt.Println(paint(fmt.Sprintf("frens channel — %s", r.Run), color, 1))
 	if r.Goal != "" {
-		fmt.Println(dim("goal: "+oneline(r.Goal), color))
+		fmt.Println(dim("goal: "+clipSummary(r.Goal), color))
 	}
 	if len(members) == 0 {
 		fmt.Println(dim("(no teammates yet)", color))

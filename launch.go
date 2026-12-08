@@ -123,15 +123,13 @@ func cmdInit(args []string) {
 		name = "frens: " + g
 	}
 
+	// hub-drain can start before Rex returns the window and block IDs.
+	saveRun(r)
 	win := rexSplitJSON("window", "new", name, "-c", cwd, "--json", "--",
-		"tail", "-n", "+1", "-F", channelPath(r))
-	r.Window = win.WindowID
-	r.ChannelBlock = firstBlock(win, "channel pane")
-
-	hub := rexSplitJSON("split", "-b", r.ChannelBlock, "--split=below", "--ratio", "28",
-		"-c", cwd, "--label", "hub", "--json", "--",
 		selfBin(), "hub-drain", "--run", id)
-	r.HubBlock = firstBlock(hub, "hub pane")
+	r.Window = win.WindowID
+	r.HubBlock = firstBlock(win, "feed pane")
+	r.ChannelBlock = r.HubBlock
 	r.LeadBlock = env("REX_BLOCK")
 
 	saveRun(r)
@@ -141,7 +139,7 @@ func cmdInit(args []string) {
 
 	fmt.Printf("run:     %s\n", id)
 	fmt.Printf("goal:    %s\n", goal)
-	fmt.Printf("tab:     %s  (Channel %s, hub %s)\n", r.Window, r.ChannelBlock, r.HubBlock)
+	fmt.Printf("tab:     %s  (feed %s)\n", r.Window, r.HubBlock)
 	fmt.Printf("lead:    %s\n", r.LeadBlock)
 	fmt.Println("next: frens add <role> --brief \"<slice>\"  for each teammate")
 }
@@ -319,9 +317,11 @@ func seedClaudeTrustAt(cwd, configDir string) {
 }
 
 // splitDirFor picks the default split direction for the nth fren added (0-based),
-// alternating vertical (right) and horizontal (below) so the team's panes tile
-// into a grid rather than a single row of shrinking slivers.
+// reserving the right rail first, then subdividing only the previous agent.
 func splitDirFor(n int) string {
+	if n == 0 {
+		return "left"
+	}
 	if n%2 == 1 {
 		return "below"
 	}
@@ -428,20 +428,23 @@ func cmdAdd(args []string) {
 			seedClaudeTrust(cwd)
 		}
 	}
-	ratio := fl["ratio"]
-	if ratio == "" {
-		ratio = "50"
-	}
-
 	anchor := r.ChannelBlock
 	if r.LastBlock != "" {
 		anchor = r.LastBlock
 	}
-	// By default, alternate the split axis per fren (right, below, right, …) so
-	// the team's panes tile into a grid instead of a row of ever-thinner slivers.
-	// r.Splits counts frens already added on this host; it is persisted, so an
-	// async join can't skew the count. An explicit --split overrides.
 	dir := splitDirFor(r.Splits)
+	ratio := "50"
+	if r.Splits == 0 {
+		if host == "" && r.ChannelBlock == r.HubBlock {
+			ratio = "68"
+		} else {
+			// Remote panes and older two-pane runs have no feed rail to reserve.
+			dir = "right"
+		}
+	}
+	if fl["ratio"] != "" {
+		ratio = fl["ratio"]
+	}
 	if fl["split"] != "" {
 		d, ok := forkDirs[strings.ToLower(fl["split"])]
 		if !ok {

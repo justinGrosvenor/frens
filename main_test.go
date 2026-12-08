@@ -563,9 +563,14 @@ func TestFormatChannelLine(t *testing.T) {
 	const stamp = "[2026-12-07T12:34:56] "
 	const width = 6
 	sgr := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	long := "first  ⏎  second\t" + strings.Repeat("é", 100)
+	clipped := "first second " + strings.Repeat("é", 86) + "…"
 	for _, tc := range []struct {
 		name, body, role, want string
 	}{
+		{"long join", "writer joined (cc) — " + long, "writer", "joined (cc) — " + clipped},
+		{"long goal", "lead opened the team — goal: " + long, "lead", "opened the team — goal: " + clipped},
+		{"long say", "writer → lead: " + long, "writer", "→ lead  " + long},
 		{"say", "writer → lead: use A → B: retry", "writer", "→ lead  use A → B: retry"},
 		{"join", "writer joined (cc) — map A → B", "writer", "joined (cc) — map A → B"},
 		{"note", "writer noted schema: A → B", "writer", "noted schema: A → B"},
@@ -779,7 +784,7 @@ func TestSubmitDelay(t *testing.T) {
 }
 
 func TestSplitDirFor(t *testing.T) {
-	want := []string{"right", "below", "right", "below", "right"}
+	want := []string{"left", "below", "right", "below", "right"}
 	for n, w := range want {
 		if got := splitDirFor(n); got != w {
 			t.Errorf("splitDirFor(%d) = %q, want %q", n, got, w)
