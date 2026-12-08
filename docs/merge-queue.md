@@ -4,9 +4,10 @@ A serialized, combination-tested merge queue built from a GitHub Actions workflo
 small `gh`-driven processor. It is INDEPENDENT of GitHub's native merge queue: it never
 uses the `merge_group` event and needs no native-queue configuration, so it works on any
 plan and any repo, including personal-account repos and private repos not on Enterprise
-Cloud. It is proven in frens (a Go repo) and designed to be ported to AverCare (a TS/bun
-monorepo) by copy-translating one small pure function and reusing the same `gh` and `git`
-commands.
+Cloud. It is developed in frens (a Go repo), where the decision core is exhaustively
+unit-tested and the dry-run is exercised on a committed fixture; a live queued land in frens
+is a later step. It is designed to be ported to AverCare (a TS/bun monorepo) by
+copy-translating one small pure function and reusing the same `gh` and `git` commands.
 
 The base branch and the required check name are inputs, never hardcoded, so the same
 processor serves `main` + `ci` in frens and `dev` + an aggregate CI gate in AverCare.
@@ -23,8 +24,9 @@ once.
 
 ## Prerequisites
 
-Set all three before enabling the queue. frens already satisfies them; an AverCare port
-must set each one explicitly.
+Set all three before enabling the queue. An AverCare port must set each one explicitly.
+Each item notes frens's current status; frens's token and workflow (item 2) are configured
+when the queue workflow is added, not before.
 
 1. Base-move closure (REQUIRED, pick exactly ONE):
    - enable strict "Require branches to be up to date before merging" branch protection on
@@ -34,9 +36,11 @@ must set each one explicitly.
    This is required, not a recommendation. `gh pr merge` has no base compare-and-swap, so
    without it a PR that went green against an older base can still land after the base moved,
    putting an untested combination on the base. With strict up-to-date on, GitHub refuses the
-   stale merge atomically at merge time; the processor then re-updates and re-tests. Strict
-   up-to-date is a free checkbox on any plan and is NOT an Enterprise feature. frens `main`
-   has it on; AverCare should enable it on `dev`.
+   stale merge atomically at merge time; the processor then re-updates and re-tests. Branch
+   protection is NOT an Enterprise feature: GitHub Free includes protected branches on PUBLIC
+   repositories. On a free PRIVATE repo, where branch protection may be unavailable, use the
+   exclusive-writer option instead. frens `main` has strict up-to-date on; AverCare enables it
+   on `dev` where branch protection is available, otherwise uses the exclusive-writer option.
 
 2. Token and the security boundary (REQUIRED):
    - Run the queue with a token that CAN trigger workflows and has `contents:write` and
@@ -49,9 +53,11 @@ must set each one explicitly.
      exercised solely by the ordinary CI workflow, which does not hold the queue token. This
      prevents a malicious PR from running with merge and label privileges.
 
-3. Check alignment (point `--check` at ONE aggregate gate):
-   - `--check` MUST name one required status that is green only when every required sub-check
-     is green, and branch protection must require EXACTLY that aggregate.
+3. Check alignment, where branch protection is used (point `--check` at ONE aggregate gate):
+   - Where branch protection requires checks, `--check` MUST name one required status that is
+     green only when every required sub-check is green, and branch protection must require
+     EXACTLY that aggregate. (With the exclusive-writer option and no required checks, there is
+     no required-check set to align with and this item does not apply.)
    - Why: GitHub reports a PR's merge state as BLOCKED when any required check (including a
      sibling you did not name in `--check`) is merely PENDING. If `--check` points at one of
      several required contexts, a PR green on `--check` but waiting on a required sibling
@@ -110,8 +116,8 @@ a green check against a stale base is never acted on.
   merge-base, or mergeStateStatus BEHIND), conflict/blocked status (mergeStateStatus DIRTY /
   BLOCKED), and the required check conclusion for that exact head commit (`gh pr checks` or
   `gh api` for the check-runs on the head SHA).
-- UpdateBranch: `gh pr update-branch <n>` (merges base into the PR head on any plan; no
-  force-push, so branch protection is satisfied and the merge topology is preserved).
+- UpdateBranch: `gh pr update-branch <n>` (merges base into the PR head; no force-push, so
+  branch protection is satisfied and the merge topology is preserved).
 - WaitCheck: poll the required check for the exact head commit until it concludes or the
   timeout fires. Set the timeout GENEROUSLY above the repo's max CI duration so a slow but
   green check is not evicted. A check that never concludes is a Skip (see outcome mapping),
