@@ -1,0 +1,207 @@
+# Portable merge queue
+
+A serialized, combination-tested merge queue built from a GitHub Actions workflow and a
+small `gh`-driven processor. It is INDEPENDENT of GitHub's native merge queue: it never
+uses the `merge_group` event and needs no native-queue configuration, so it works on any
+plan and any repo, including personal-account repos and private repos not on Enterprise
+Cloud. It is proven in frens (a Go repo) and designed to be ported to AverCare (a TS/bun
+monorepo) by copy-translating one small pure function and reusing the same `gh` and `git`
+commands.
+
+The base branch and the required check name are inputs, never hardcoded, so the same
+processor serves `main` + `ci` in frens and `dev` + an aggregate CI gate in AverCare.
+
+## What it does
+
+PRs opt in by a label (default `queue:ready`). A single processor, serialized so only one
+runs at a time, takes the oldest ready PR, brings it up to date on the base, waits for the
+required check to go green on that combined state, merges it with an ordinary merge commit,
+deletes the branch, and moves to the next ready PR. A PR whose check fails after the update
+is removed from the queue with a comment, and the queue continues with the rest. The base
+branch never receives a combination that was not observed green, and never two lands at
+once.
+
+## Prerequisites
+
+Set all three before enabling the queue. frens already satisfies them; an AverCare port
+must set each one explicitly.
+
+1. Base-move closure (REQUIRED, pick exactly ONE):
+   - enable strict "Require branches to be up to date before merging" branch protection on
+     the base branch, OR
+   - make the queue the exclusive writer to the base branch (no direct pushes or merges).
+
+   This is required, not a recommendation. `gh pr merge` has no base compare-and-swap, so
+   without it a PR that went green against an older base can still land after the base moved,
+   putting an untested combination on the base. With strict up-to-date on, GitHub refuses the
+   stale merge atomically at merge time; the processor then re-updates and re-tests. Strict
+   up-to-date is a free checkbox on any plan and is NOT an Enterprise feature. frens `main`
+   has it on; AverCare should enable it on `dev`.
+
+2. Token and the security boundary (REQUIRED):
+   - Run the queue with a token that CAN trigger workflows and has `contents:write` and
+     `pull-requests:write`. Prefer a GitHub App installation token over a personal access
+     token: it is scoped, auditable, higher rate limit, and not tied to one person.
+     The stock `GITHUB_TOKEN` does NOT trigger further workflow runs, so with it the
+     combined-state check may never start and the post-merge drain may not re-trigger.
+   - The workflow checks out and runs ONLY the trusted base ref's processor code and NEVER
+     checks out or executes PR head content while that write token is in scope. PR code is
+     exercised solely by the ordinary CI workflow, which does not hold the queue token. This
+     prevents a malicious PR from running with merge and label privileges.
+
+3. Check alignment (point `--check` at ONE aggregate gate):
+   - `--check` MUST name one required status that is green only when every required sub-check
+     is green, and branch protection must require EXACTLY that aggregate.
+   - Why: GitHub reports a PR's merge state as BLOCKED when any required check (including a
+     sibling you did not name in `--check`) is merely PENDING. If `--check` points at one of
+     several required contexts, a PR green on `--check` but waiting on a required sibling
+     reads BLOCKED, and the processor would remove it from the queue even though it was
+     healthy and just waiting. Point `--check` at the aggregate so `--check` green implies all
+     sub-checks green, and BLOCKED can then only mean a real block such as a missing review.
+   - frens has a single required check (`ci`), so this is automatic there. AverCare's `dev`
+     requires several contexts, so add one aggregate status (a job that depends on all the
+     others and reports a single context) and point `--check` at it.
+
+## How the processor decides
+
+The processor is split into a PURE decision core and a thin imperative shell. The core is
+the thing you port; the shell is a handful of `gh` and `git` commands.
+
+### The pure core
+
+The core maps one candidate PR's state to the next action. It has no I/O, no clock, and no
+globals, so it is unit-tested exhaustively and ports directly to another language.
+
+State:
+- `Check`: the required check's conclusion for the PR's CURRENT head commit
+  (None, Pending, Success, or Failure). A still-running check is Pending, never Failure.
+- `UpToDate`: whether the PR head already contains the current base tip.
+- `Mergeable`: Clean, Conflict, or Blocked (ignoring up-to-dateness).
+- `Attempts`: how many check re-runs have been spent on the current head commit.
+
+Config:
+- `Retries`: max check re-runs for a concluded failure before the PR is skipped (default 0).
+
+Decision table (evaluated for the oldest ready PR):
+
+1. Mergeable is Conflict -> Skip ("branch conflicts with base; rebase and re-add the label")
+2. Mergeable is Blocked  -> Skip ("merge blocked by branch protection; satisfy reviews")
+   (safe ONLY under prerequisite 3: `--check` equals the required-check set)
+3. not UpToDate          -> UpdateBranch (merge base into head, push; starts the combined check)
+4. Check is Failure and Attempts < Retries -> ReRequestCheck (re-run the failed check for the
+   current head commit and bump Attempts; NOT UpdateBranch, which is a no-op when already up to
+   date, and NOT WaitCheck, which would just re-observe the same failure)
+5. Check is Failure and Attempts >= Retries -> Skip ("required check failed on the up-to-date
+   branch")
+6. Check is None or Pending -> WaitCheck (poll the check for the current head commit, bounded
+   timeout)
+7. Check is Success -> Merge
+
+Invariant: Merge is returned ONLY when the PR is Clean, UpToDate, and Success. No None,
+Pending, or Failure state, and no not-UpToDate or non-Clean state, can fall through to a
+merge. The ordering is load-bearing: up-to-dateness is resolved before any check decision, so
+a green check against a stale base is never acted on.
+
+### The shell (gh and git)
+
+- List ready PRs oldest-first:
+  `gh pr list --label <label> --state open --json number,createdAt,headRefName,headRefOid --jq 'sort_by(.createdAt)'`
+- Build State for one PR: read the head commit, whether head contains the base tip (git
+  merge-base, or mergeStateStatus BEHIND), conflict/blocked status (mergeStateStatus DIRTY /
+  BLOCKED), and the required check conclusion for that exact head commit (`gh pr checks` or
+  `gh api` for the check-runs on the head SHA).
+- UpdateBranch: `gh pr update-branch <n>` (merges base into the PR head on any plan; no
+  force-push, so branch protection is satisfied and the merge topology is preserved).
+- WaitCheck: poll the required check for the exact head commit until it concludes or the
+  timeout fires. Set the timeout GENEROUSLY above the repo's max CI duration so a slow but
+  green check is not evicted. A check that never concludes is a Skip (see outcome mapping),
+  never a merge.
+- ReRequestCheck: re-run the required check for the current head commit (for example
+  `gh run rerun --failed`, or `gh api` to re-dispatch), bump Attempts, then WaitCheck again.
+- Merge: `gh pr merge <n> --merge --delete-branch --match-head-commit <head>`. `--merge` keeps
+  the combined topology (no squash). `--match-head-commit <head>` pins the merge to the exact
+  commit observed green, so a push that lands between observe-green and merge aborts the merge
+  instead of landing an untested commit.
+- Skip: `gh pr edit <n> --remove-label <label>` then `gh pr comment <n> --body "<reason>"`.
+
+The loop: pick the oldest ready PR, re-read its state FRESH, decide, execute, repeat until the
+queue is drained. State is re-read immediately before every action, the merge most of all:
+after the check goes green the shell re-reads and merges only if the decision is still Merge,
+pinning `--match-head-commit` to the fresh head commit. That re-read is a cheap early-out that
+skips a doomed merge when the base moved; the actual base-move guarantee is prerequisite 1, not
+the re-read.
+
+## Outcome mapping (do not collapse these)
+
+Removing a PR from the queue (de-labeling) must happen ONLY when the PR itself is at fault.
+Three outcomes stay distinct:
+
+- WaitCheck timeout, Conflict, Blocked, or a concluded Failure past the retry budget -> SKIP:
+  remove the label and comment. The PR leaves the queue until a human re-labels it.
+- The re-confirm early-out finds the branch behind base, or (with strict up-to-date on) GitHub
+  refuses the merge as behind -> RE-CONVERGE: keep the label, update, re-test. Never de-label.
+- The `--match-head-commit` pin aborts the merge because the PR head moved -> RE-CONVERGE: keep
+  the label, re-read the new head, re-test. Never de-label.
+
+A behind base or a moved head is transient and not the PR's fault, so those never route through
+Skip.
+
+## Why the base stays good (given the prerequisites)
+
+The processor always updates and tests a PR on the current base before merging, and gates the
+merge on the check for the exact post-update head commit. So the only thing that reaches the
+base is a combination observed green. A base move between that test and the merge is prevented
+by prerequisite 1 (strict up-to-date or an exclusive base writer). A head move is caught by
+`--match-head-commit`. A failure removes that one PR and the queue continues, so a red
+combination is never merged and the base is never left broken.
+
+## Flaky checks
+
+Only a concluded failure, timed out, or cancelled result counts as Failure; a running check is
+Pending. A concluded failure de-labels immediately ("red means red"). A check that never
+concludes is handled by the WaitCheck timeout (a Skip), kept distinct from a concluded failure.
+`--retries` (default 0) bounds automatic re-runs of a concluded failure before skipping; raise
+it only for genuinely noisy CI. A de-labeled PR re-enters the queue when a human re-adds the
+label.
+
+## Dry run
+
+`--dry-run` prints, per ready PR, the decided action and the exact command it would run,
+mutating nothing. State comes from live read-only reads, or from a `--state-file` JSON fixture
+for a deterministic, network-free proof (and for the port's own tests). Run it before enabling
+the queue to confirm the decisions and the wiring.
+
+## The workflow
+
+A single workflow (for example `.github/workflows/merge-queue.yml`) with:
+
+- `concurrency: { group: merge-queue, cancel-in-progress: false }` so at most one processor
+  runs for the whole repo, and a running land is never interrupted.
+- Triggers: `pull_request: types: [labeled]`, `push` to the base branch, a `schedule` cron
+  (every ~15 minutes, a safety net), and `workflow_dispatch`.
+- A checkout of the trusted base ref only (never the PR head), running the processor with the
+  queue token in scope (prerequisite 2).
+
+Because the processor is idempotent and reads live state on every pass, it does not matter if
+triggers are coalesced or a pending run is superseded; at least one run fires after the last
+state change and re-converges from whatever the live state is.
+
+## Porting to AverCare (TS/bun)
+
+1. Translate the pure core (State, the action enum, and the decision table) to TypeScript. It
+   is a direct, mechanical translation with the same ordering and the same invariant, and the
+   same exhaustive cross-product test.
+2. Reuse the shell commands above verbatim from a bun script; they are plain `gh` and `git`.
+3. Pass `--base dev` and `--check <aggregate gate>` as inputs. Add the aggregate status job
+   (prerequisite 3) and require exactly it in branch protection.
+4. Set prerequisites 1 and 2 on `dev` (strict up-to-date, and a GitHub App installation token
+   with the trusted-base checkout boundary).
+
+## Scale and limits
+
+Throughput is one land per CI duration, because each PR is serialized and re-tested on the
+latest base. That is inherent to combination-testing without the native queue's batching, and
+is fine for frens and AverCare land rates. Speculative batching (test several stacked PRs
+together and bisect on failure) is a possible future optimization and is deliberately out of
+scope here, because the strictly serial version is simple and, given prerequisite 1, leaves the
+base good.
