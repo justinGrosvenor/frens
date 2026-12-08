@@ -149,17 +149,13 @@ On a failed check with no retries left, a conflict, a blocked merge state,
 or a check timeout, the processor removes the label and comments on the PR.
 It then looks for the next ready PR.
 
-If the branch falls behind, the processor updates and checks it again. If
-GitHub refuses the merge, the Go shell inspects the error. For recognized
-messages about a moved head or base it keeps the label and reads fresh
-state. An unrecognized error stops the run for inspection.
+After a merge refusal, the processor reads fresh state and decides again.
+If the base moved, it updates the branch. If the head changed, it checks the
+new revision. Only consecutive refusals while fresh state still permits a
+merge count toward the retry limit. At the limit the run reports the error
+and keeps the label. The GitHub CLI's error text supplies diagnostic hints.
+Use the same state-based decision in a port.
 [Processor loop](../cmd/mergequeue/drive.go)
-
-For a port, read fresh PR state after a merge refusal and run the decision
-again. A moved head needs its own check, and a branch behind the base needs
-an update. If the state still permits a merge, bound any retries and report
-the refusal. Use the error text for diagnostics. Its wording can vary with
-the GitHub CLI version or locale.
 
 ## What the check covers
 
