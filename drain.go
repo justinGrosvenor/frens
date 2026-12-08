@@ -236,6 +236,10 @@ func drainLineDispatched(r Run, members []Member, pending map[string][]pendingMs
 		}
 		from, key, value := f[1], f[2], unb64(f[3])
 		notes := loadNotes(r)
+		// Note.At is a note's OWN display timestamp in notes.json; no reader parses
+		// it, so it intentionally stays time-of-day here even though the channel.log
+		// record stamp is now dated (stampLayout). Dating it for one consistent
+		// timestamp story is a deliberate, tracked follow-up, not an oversight.
 		notes[key] = Note{Key: key, Value: value, From: from, At: time.Now().Format("15:04:05")}
 		saveNotes(r, notes)
 		// A note is recorded context, not a broadcast turn: record it on the

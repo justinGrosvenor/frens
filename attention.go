@@ -124,20 +124,22 @@ func cmdWait(args []string) {
 	me := resolveFrom(env("FRENS_ME"), env("REX_BLOCK"), loadRoster(r))
 	path := channelPath(r)
 	off := fileSize(path) // only events after now count
-	// recent-then-wait: read the log once, scan its recent tail, and set off to
-	// its end so the tail scan and the block loop meet with no gap — an event that
-	// lands between the read and the first loop read is past off and the loop still
-	// catches it (no new lost-wakeup window). me-authored lines stay excluded.
+	// recent-then-wait: read the log once, scan its recent tail, and set off to the
+	// last complete-record boundary (completeLen) so the tail scan and the block
+	// loop meet with no gap and no overlap — every complete record is read by the
+	// scan OR the loop, never both; an event that lands between the read and the
+	// first loop read is past off and the loop still catches it (no new lost-wakeup
+	// window), and a half-written trailing record is left for the loop to read once
+	// whole. me-authored lines stay excluded. Recency is date-aware (withinWindow
+	// compares absolute time), so an old same-time-of-day line is never "recent".
 	if w, ok := fl["recent"]; ok {
 		windowSec := recentDefaultWindowSec
 		if n, err := strconv.Atoi(w); err == nil && n > 0 {
 			windowSec = n
 		}
 		if data, err := os.ReadFile(path); err == nil {
-			off = int64(len(data))
-			now := time.Now()
-			nowSOD := now.Hour()*3600 + now.Minute()*60 + now.Second()
-			if line, ok := recentMatch(data, kinds, me, nowSOD, windowSec); ok {
+			off = completeLen(data)
+			if line, ok := recentMatch(data[:off], kinds, me, time.Now(), windowSec); ok {
 				fmt.Println(line)
 				return
 			}
@@ -165,25 +167,24 @@ func cmdWait(args []string) {
 
 // gatedRosterLine matches the roster status line the drain writes when a fren
 // hits a gate: "<role> is gated:<name>" — role and name both tokens
-// ([A-Za-z0-9_-], enforced by mustToken), optionally behind channel.log's exact
-// "[HH:MM:SS] " stamp. It is anchored at BOTH ends of the line: the role must be
-// the first field (after the stamp) and the name the last, so it matches only
-// the standalone status record the status case emits (fmt.Sprintf("%s is %s"),
-// state "gated:<name>"). Anchoring the prefix to the stamp specifically (not any
-// "] ") means a record that carries a second "] " — a done summary like
-// "[done:x] foo is gated:y" — is not mistaken for a gated status either.
-var gatedRosterLine = regexp.MustCompile(`^(?:\[\d\d:\d\d:\d\d\] )?[A-Za-z0-9_-]+ is gated:[A-Za-z0-9_-]+$`)
+// ([A-Za-z0-9_-], enforced by mustToken). waitMatch applies it to the STRIPPED
+// record body (stripStamp first), so the stamp is already gone and this regex no
+// longer encodes the stamp shape — one fewer place the format lives, so the dated
+// stamp can't silently break it. It is anchored at BOTH ends: the role must be the
+// body's first field and the name its last, so it matches only the standalone
+// status record the status case emits (fmt.Sprintf("%s is %s"), state
+// "gated:<name>"). A record that carried a second "] " — a done summary like
+// "[done:x] foo is gated:y" — still fails: its stripped body starts with "[".
+var gatedRosterLine = regexp.MustCompile(`^[A-Za-z0-9_-]+ is gated:[A-Za-z0-9_-]+$`)
 
-// stripStamp drops channel.log's leading "[HH:MM:SS] " record stamp, so a matcher
-// can look at the record body from its first field. It keys on the time shape
-// (brackets plus the two ':' separators) rather than a bare '[', so a stamp-less
-// "[done:role] …" record (as tests feed in) is left intact.
+// stripStamp drops channel.log's leading "[<stamp>] " record stamp (stampLayout),
+// so a matcher can look at the record body from its first field. It routes through
+// the one parser splitStamp, so a stamp-less "[done:role] …" record (as tests feed
+// in) or a legacy time-only line in a mixed file is left intact: splitStamp returns
+// ok=false and hands back the whole line as the body.
 func stripStamp(line string) string {
-	if len(line) >= 11 && line[0] == '[' && line[3] == ':' && line[6] == ':' &&
-		line[9] == ']' && line[10] == ' ' {
-		return line[11:]
-	}
-	return line
+	_, body, _ := splitStamp(line)
+	return body
 }
 
 // authoredBy reports whether a channel record was written by `me`. A waiter must
@@ -242,7 +243,9 @@ func waitMatch(kinds []string, line, me string) bool {
 			//   - the gate ping say "...is blocked at gate "<name>"...", whose %q
 			//     quote around the name (gatePingLine) prose never carries.
 			// The ping also matches "blocked", so --for gated stays a superset synonym.
-			if gatedRosterLine.MatchString(line) || strings.Contains(line, `is blocked at gate "`) {
+			// The roster line is anchored, so it is matched against the stamp-stripped
+			// body; the ping is a substring so it is matched on the raw line.
+			if gatedRosterLine.MatchString(stripStamp(line)) || strings.Contains(line, `is blocked at gate "`) {
 				return true
 			}
 		}
@@ -263,49 +266,61 @@ func fileSize(p string) int64 {
 // without reaching back into stale history a caller has already acted on.
 const recentDefaultWindowSec = 5
 
-// stampSecondsOfDay parses channel.log's "[HH:MM:SS]" record stamp into seconds
-// since midnight, or -1 when the line has no parseable stamp (so such a line is
-// never considered "recent"). Pure, like the rest of the matcher.
-func stampSecondsOfDay(line string) int {
-	if len(line) < 10 || line[0] != '[' || line[3] != ':' || line[6] != ':' || line[9] != ']' {
-		return -1
+// completeLen returns the byte length of data up to and including its last
+// newline — the offset of the first byte of any unterminated trailing record.
+// recent-then-wait uses it as the EXACT hand-off offset between the recent-tail
+// scan and the block loop: the scan reads only the complete records in
+// data[:completeLen] and the loop resumes at completeLen, so every complete
+// record is read by exactly one of them (never both, never neither), and a
+// half-written final record (a hub append caught mid-write, before its trailing
+// newline) is left intact for the loop to read once whole rather than being
+// matched or split at the boundary. Data with no newline is all-incomplete, so
+// completeLen is 0 and the loop owns it.
+func completeLen(data []byte) int64 {
+	for i := len(data) - 1; i >= 0; i-- {
+		if data[i] == '\n' {
+			return int64(i + 1)
+		}
 	}
-	h, e1 := strconv.Atoi(line[1:3])
-	m, e2 := strconv.Atoi(line[4:6])
-	s, e3 := strconv.Atoi(line[7:9])
-	if e1 != nil || e2 != nil || e3 != nil || h > 23 || m > 59 || s > 59 {
-		return -1
-	}
-	return h*3600 + m*60 + s
+	return 0
 }
 
-// withinWindow reports whether a record stamped at stampSOD is at most windowSec
-// seconds before nowSOD, wrapping once across midnight (a stamp of 23:59:58 is
-// "2s ago" at 00:00:00). A future stamp (clock jitter) is treated as not recent.
-// stampSOD < 0 (no stamp) is never recent.
-func withinWindow(stampSOD, nowSOD, windowSec int) bool {
-	if stampSOD < 0 {
+// withinWindow reports whether a record stamped at `stamp` is recent: at most
+// windowSec seconds before `now`, and not in the future. Because the stamp is a
+// full date-time (stampLayout, parsed by splitStamp), the age is an absolute
+// wall-clock span, so a record from a prior day is ~24h old and NEVER recent —
+// the >24h, same-time-of-day false-recent that the old time-of-day stamp allowed
+// on a multiday run is impossible BY CONSTRUCTION, with no midnight-wrap
+// arithmetic to get wrong. A zero `stamp` (an unparseable or stamp-less line,
+// where splitStamp returned ok=false) is never recent; a future stamp (clock
+// skew/jitter, age < 0) is not recent either, preserving the old guard.
+func withinWindow(stamp, now time.Time, windowSec int) bool {
+	if stamp.IsZero() {
 		return false
 	}
-	diff := nowSOD - stampSOD
-	if diff < 0 {
-		diff += 86400 // stamp was before midnight, now is after
-	}
-	return diff <= windowSec
+	age := now.Sub(stamp)
+	return age >= 0 && age <= time.Duration(windowSec)*time.Second
 }
 
-// recentMatch scans the whole channel.log `data` for the FIRST record (in file,
-// i.e. chronological, order) that is both within windowSec seconds of nowSOD and
-// a waitMatch for kinds on behalf of me. It is the "recent" half of
-// recent-then-wait: pure and file-free so the recency logic is unit-testable, and
-// it reuses waitMatch so me-authored lines and the tightened kind shapes carry
-// over unchanged. Returns ("", false) when nothing recent matches.
-func recentMatch(data []byte, kinds []string, me string, nowSOD, windowSec int) (string, bool) {
+// recentMatch scans channel.log `data` for the FIRST record (in file, i.e.
+// chronological, order) that is both recent (within windowSec of `now`, by its
+// parsed stamp) and a waitMatch for kinds on behalf of me. It is the "recent"
+// half of recent-then-wait: pure and file-free so the recency logic is
+// unit-testable, and it reuses the one parser (splitStamp, via withinWindow) and
+// waitMatch so me-authored lines and the tightened kind shapes carry over
+// unchanged. A line with no parseable stamp is skipped (never recent). Returns
+// ("", false) when nothing recent matches.
+//
+// cmdWait hands it only COMPLETE records (data sliced at completeLen), so a
+// half-written trailing record is never matched here; it is left for the block
+// loop to read once it is whole.
+func recentMatch(data []byte, kinds []string, me string, now time.Time, windowSec int) (string, bool) {
 	for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
 		if line == "" {
 			continue
 		}
-		if !withinWindow(stampSecondsOfDay(line), nowSOD, windowSec) {
+		stamp, _, _ := splitStamp(line)
+		if !withinWindow(stamp, now, windowSec) {
 			continue
 		}
 		if waitMatch(kinds, line, me) {
