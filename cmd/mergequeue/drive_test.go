@@ -122,18 +122,23 @@ func TestDriveRetryExhaustedSkips(t *testing.T) {
 	}
 }
 
-func TestDriveReconvergeOnMergeError(t *testing.T) {
+func TestDriveMergeRefusedBaseMovedReconverges(t *testing.T) {
+	// The merge is refused AND the base moved under us. The fresh Decide moves off Merge to
+	// UpdateBranch, so this re-converges structurally (not from the stderr text) and never skips.
 	pr := &fakePR{number: 1, headRef: "f", headSHA: "h1", merge: "CLEAN", check: CheckSuccess, upToDate: true}
 	w := world1(pr)
 	calls := 0
 	w.mergeErr = func(p *fakePR) error {
 		calls++
 		if calls == 1 {
+			p.upToDate = false
+			p.merge = "BEHIND"
 			return &cmdError{name: "gh", args: []string{"pr", "merge"}, stderr: "Base branch was modified. Review and try the merge again."}
 		}
-		return nil // second attempt succeeds
+		return nil
 	}
-	oc, err := driveProc(w, 0, time.Minute, time.Millisecond).drivePR(prInput{Number: 1, HeadRefName: "f"})
+	w.onUpdate = func(p *fakePR) { p.upToDate = true; p.headSHA = "h2"; p.merge = "CLEAN"; p.check = CheckSuccess }
+	oc, err := driveProc(w, 0, 10*time.Second, time.Millisecond).drivePR(prInput{Number: 1, HeadRefName: "f"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,10 +146,60 @@ func TestDriveReconvergeOnMergeError(t *testing.T) {
 		t.Fatalf("outcome = %v, want merged after re-converge", oc)
 	}
 	if len(w.skipped) != 0 {
-		t.Errorf("a transient merge refusal must NOT skip the PR; skipped=%v", w.skipped)
+		t.Errorf("a base-move refusal must NOT skip the PR; skipped=%v", w.skipped)
+	}
+	if !w.hasCall("gh pr update-branch 1") {
+		t.Error("expected an update-branch after the base-move refusal (structural re-converge)")
+	}
+	if !w.hasCall("gh pr merge 1 --merge --delete-branch --match-head-commit h2") {
+		t.Errorf("should merge the updated head h2; calls: %v", w.calls)
+	}
+}
+
+func TestDriveMergeRefusedStillMergeableRetries(t *testing.T) {
+	// Transient refusal whose stderr does NOT match isReconverge, yet the fresh Decide still
+	// says Merge: the structural path bounded-retries (proving the text heuristic is not the
+	// authority) and then merges.
+	pr := &fakePR{number: 1, headRef: "f", headSHA: "h1", merge: "CLEAN", check: CheckSuccess, upToDate: true}
+	w := world1(pr)
+	calls := 0
+	w.mergeErr = func(p *fakePR) error {
+		calls++
+		if calls == 1 {
+			return &cmdError{name: "gh", args: []string{"pr", "merge"}, stderr: "GraphQL: something transient"}
+		}
+		return nil
+	}
+	oc, err := driveProc(w, 0, time.Minute, time.Millisecond).drivePR(prInput{Number: 1, HeadRefName: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oc != outcomeMerged {
+		t.Fatalf("outcome = %v, want merged after a bounded retry", oc)
 	}
 	if calls < 2 {
-		t.Errorf("expected a second merge attempt after re-converge, got %d", calls)
+		t.Errorf("expected a second merge attempt, got %d", calls)
+	}
+	if len(w.skipped) != 0 {
+		t.Errorf("a transient refusal must not skip; skipped=%v", w.skipped)
+	}
+}
+
+func TestDriveMergeRefusedPersistentSurfaces(t *testing.T) {
+	// The merge keeps being refused while the fresh Decide still says Merge: this is genuinely
+	// unexpected, so after the bounded retries it surfaces an error rather than looping or
+	// de-labeling.
+	pr := &fakePR{number: 1, headRef: "f", headSHA: "h1", merge: "CLEAN", check: CheckSuccess, upToDate: true}
+	w := world1(pr)
+	w.mergeErr = func(p *fakePR) error {
+		return &cmdError{name: "gh", args: []string{"pr", "merge"}, stderr: "HTTP 500"}
+	}
+	_, err := driveProc(w, 0, time.Minute, time.Millisecond).drivePR(prInput{Number: 1, HeadRefName: "f"})
+	if err == nil {
+		t.Fatal("expected a persistent still-mergeable refusal to surface an error")
+	}
+	if len(w.skipped) != 0 {
+		t.Errorf("must not de-label on a surfaced error; skipped=%v", w.skipped)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 const (
 	defaultMaxRounds = 200 // per-PR actions before giving up
 	defaultMaxDrain  = 100 // PRs processed per run before giving up
+	maxMergeRefusals = 3   // merges refused while state still says Merge, before surfacing
 )
 
 // processor runs the live shell: it reads state and executes actions through an injectable
@@ -105,11 +106,13 @@ func (p *processor) drain() (int, error) {
 
 // drivePR drives one PR to a terminal outcome (merged or skipped). It re-reads FRESH state at
 // the top of every round, so the decision (and the merge in particular) always acts on the
-// current head and base. Attempts is reset whenever the head SHA changes. A merge refused
-// because the base or head moved re-converges (keeps the label, loops) rather than skipping.
+// current head and base. Attempts is reset whenever the head SHA changes. A refused merge is
+// classified STRUCTURALLY, not from the error text: drivePR re-reads and re-runs Decide, and
+// re-converges (keeps the label, loops) whenever the fresh decision has moved off Merge.
 func (p *processor) drivePR(pr prInput) (outcome, error) {
 	attempts := 0
 	lastSHA := ""
+	mergeRefusals := 0
 	for round := 0; round < defaultMaxRounds; round++ {
 		st, headSHA, baseRef, err := p.readState(pr)
 		if err != nil {
@@ -128,6 +131,9 @@ func (p *processor) drivePR(pr prInput) (outcome, error) {
 		}
 		st.Attempts = attempts
 		a := Decide(st, Config{Retries: p.cfg.Retries})
+		if a.Kind != ActMerge {
+			mergeRefusals = 0 // only consecutive still-Merge-yet-refused refusals count toward the bound
+		}
 		switch a.Kind {
 		case ActSkip:
 			if err := p.skip(pr, a.Reason); err != nil {
@@ -161,11 +167,24 @@ func (p *processor) drivePR(pr prInput) (outcome, error) {
 			}
 		case ActMerge:
 			if err := p.merge(pr, headSHA); err != nil {
-				if isReconverge(err) {
-					fmt.Fprintf(p.out, "PR #%d merge deferred (base or head moved); re-converging\n", pr.Number)
-					continue
+				// Do NOT classify the refusal by stderr text. Re-converge STRUCTURALLY by
+				// looping: the top of the loop re-reads fresh state and re-runs Decide, which
+				// handles every transient cause on its own (base moved -> UpdateBranch, head
+				// moved -> WaitCheck, now Blocked or Conflict -> Skip, retargeted off base ->
+				// the baseRef defer check above). mergeRefusals (reset above whenever the
+				// decision is not Merge) bounds ONLY the genuinely-unexpected case: fresh state
+				// still says Merge yet the merge keeps being refused. isReconverge is a
+				// diagnostic hint only, never the authority.
+				mergeRefusals++
+				if mergeRefusals > maxMergeRefusals {
+					return 0, fmt.Errorf("pr #%d: merge refused %d times in a row while state still indicated mergeable; giving up: %w", pr.Number, mergeRefusals, err)
 				}
-				return 0, err
+				hint := ""
+				if isReconverge(err) {
+					hint = " (base or head moved)"
+				}
+				fmt.Fprintf(p.out, "PR #%d merge refused%s; re-reading and re-deciding on fresh state (refusal %d of %d)\n", pr.Number, hint, mergeRefusals, maxMergeRefusals)
+				continue
 			}
 			fmt.Fprintf(p.out, "PR #%d merged (pinned %s)\n", pr.Number, headSHA)
 			return outcomeMerged, nil
