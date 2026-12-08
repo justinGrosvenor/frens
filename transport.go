@@ -213,23 +213,40 @@ func captureTail(capture string) string {
 	return strings.Join(nonEmpty, "\n")
 }
 
-// composerUnsubmitted reports whether the pasted text is still sitting in the
-// composer — i.e. the Enter did not submit it. It compares the composer region
-// before the Enter (pre, where the paste is known to sit) with the region after
-// (post). A successful submit always clears the paste from the composer AND shifts
-// the bottom of the screen, so an unchanged region that still shows the delivered
-// text means the handoff did not land. Comparing pre vs post (rather than merely
-// looking for the text) avoids a false alarm from the submitted copy that scrolls
-// up into the transcript. Pure and capture-only, so it is unit-testable.
-func composerUnsubmitted(pre, post, text string) bool {
+// submitState is deliver's reading of whether a pressed Enter submitted the
+// paste, from comparing the composer region before and after (see composerState).
+type submitState int
+
+const (
+	submitObserved     submitState = iota // the composer changed — the message went
+	submitPending                         // unchanged and still visibly holding the paste
+	submitUnobservable                    // unchanged, but the paste can't be located to be sure
+)
+
+// composerState classifies a pressed Enter by comparing the composer region
+// before it (pre, where the paste was placed) with the region after (post):
+//
+//   - the region changed → submitObserved: a submit always clears the paste and
+//     shifts the screen, so any change means it went. (This is also why the
+//     submitted copy scrolling up into the transcript is not a false "pending".)
+//   - unchanged and pre still shows the delivered text verbatim → submitPending:
+//     definitively still sitting in the composer, so retry.
+//   - unchanged but the text can't be found → submitUnobservable: e.g. a long or
+//     multi-line paste the TUI wrapped across composer rows, so `text` is no longer
+//     a contiguous substring. We can't prove it submitted, so deliver surfaces the
+//     handoff rather than silently assuming success — a long paste that failed to
+//     submit is exactly the case submitDelay exists for.
+//
+// Pure and capture-only, so it is unit-testable without a live pane.
+func composerState(pre, post, text string) submitState {
 	preTail := captureTail(pre)
-	if text == "" || !strings.Contains(preTail, text) {
-		// The paste never showed in the composer region (scrolled off, or a harness
-		// renders it elsewhere): this signal can't speak to it, so don't claim a
-		// failure — treat it as submitted and move on.
-		return false
+	if captureTail(post) != preTail {
+		return submitObserved
 	}
-	return captureTail(post) == preTail
+	if text != "" && strings.Contains(preTail, text) {
+		return submitPending
+	}
+	return submitUnobservable
 }
 
 // deliver types a message into a fren's own pane (its next turn). The delay
@@ -280,6 +297,7 @@ func deliver(r Run, block, harness, from, msg string) {
 		return
 	}
 
+	last := submitUnobservable
 	for attempt := 1; attempt <= maxSubmitAttempts; attempt++ {
 		if _, err := rexTry("send-key", "-b", block, "enter"); err != nil {
 			channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, err))
@@ -291,11 +309,21 @@ func deliver(r Run, block, harness, from, msg string) {
 			channelAppend(r, fmt.Sprintf("(delivery to %s unconfirmed: %v)", block, err))
 			return
 		}
-		if !composerUnsubmitted(pre, post, text) {
-			return // composer cleared — the message submitted
+		last = composerState(pre, post, text)
+		if last == submitObserved {
+			return // the composer changed — the message submitted
 		}
+		// submitPending / submitUnobservable: the screen did not change, so the
+		// Enter did not take — try again.
 	}
-	channelAppend(r, fmt.Sprintf("(delivery to %s may not have submitted: composer still shows the message after %d attempts)", block, maxSubmitAttempts))
+	// Exhausted the attempts without the composer clearing. Say so on the channel
+	// so the handoff is never silently lost, distinguishing a paste still visibly
+	// stuck from one we could not observe (e.g. a long line wrapped across rows).
+	if last == submitPending {
+		channelAppend(r, fmt.Sprintf("(delivery to %s may not have submitted: composer still shows the message after %d attempts)", block, maxSubmitAttempts))
+	} else {
+		channelAppend(r, fmt.Sprintf("(delivery to %s unconfirmed: no submit observed after %d attempts)", block, maxSubmitAttempts))
+	}
 }
 
 func oneline(s string) string {
