@@ -80,10 +80,11 @@ on that revision before merging. By default, a failed check takes the PR out
 of the queue so the next can proceed.
 
 To use it in another repository, choose the base branch and one CI check
-that covers everything you require. Give the workflow a GitHub App token or
-personal access token that can trigger CI. Make the queue the sole writer to
-the base branch or configure GitHub to require up-to-date PRs before merging.
-The workflow runs independently of GitHub's native merge queue.
+that covers everything you require. Make the queue the sole writer to the base
+branch or configure GitHub to require up-to-date PRs before merging. Follow
+the guide to give the trusted workflow a GitHub App token or personal access
+token that can trigger CI. The queue runs independently of GitHub's native
+merge queue.
 [Queue setup and porting guide](docs/merge-queue.md)
 
 ## Reference
