@@ -16,7 +16,8 @@ If one agent could handle the goal, offer that option before staffing the team.
    Add `--worktree` for slices that need their own Git branches. Include
    handoffs and any review or merge requirements in the briefs.
 3. Run `frens roster` and show the roles, slices, harnesses, and panes. The
-   user can address a fren in its pane or broadcast through the Channel pane.
+   user can address a fren in its pane. Broadcast from the lead's pane with
+   `frens say all "<message>"`.
 4. Read `frens log` and `frens inbox` proactively. The hub delivers messages
    to teammate panes and records escalations for the lead to read. Use
    `frens say <role|all> "<message>"` to resolve blockers and relay changes.

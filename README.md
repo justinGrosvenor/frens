@@ -1,21 +1,20 @@
 # frens
 
-**A PM for a team of agent panes, built for [Rex](https://www.superlogical.com/rex).** Your current agent session
-becomes the project manager (PM). It gives each teammate, or *fren*, a slice of
-the job and opens a pane where you can watch the work, read the conversation,
-or talk to the agent yourself.
+frens is a CLI for running a team of coding agents in the Rex terminal. Your current agent
+session leads the team. Each teammate (a *fren*) gets a named role, a brief,
+and a terminal pane you can step into. [Get Rex](https://www.superlogical.com/rex)
 
-Use it when several agents can work in parallel but someone still needs to
-answer questions, review changes, and decide what lands. For a quick
-investigation, two frens can read the same checkout and report what they find.
-For unattended code changes, give each writer a branch and worktree, assign a
-reviewer, and have the PM merge each pull request after CI passes.
+Use frens when a job has pieces that can move independently. One agent can
+implement a parser while another checks its callers. They can ask each other
+questions by role, pause for a decision, and send their findings back to the
+lead. You can follow the handoff in one channel and see who still needs an
+answer in the roster.
 
-## Install from a checkout
+## Quickstart
 
-You'll need access to this repository, Git, and Go 1.23 or later. To run a team,
-open a Rex session with the `rex` CLI and your chosen agent CLI on PATH. Sign in
-to the agent harness before using it.
+Start with a read-only review of a repository. You'll need Git, Go 1.23 or
+later, the Rex CLI, and a signed-in agent CLI on your PATH. The example uses
+Claude Code.
 
 ```sh
 git clone https://github.com/justinGrosvenor/frens.git
@@ -25,142 +24,101 @@ export PATH="$HOME/.local/bin:$PATH"
 frens --version
 ```
 
-The installer builds the checkout and replaces `~/.local/bin/frens` atomically.
-An existing hub can finish using its running binary. Set `PREFIX` to choose
-another bin directory.
-
-## Run a first team
-
-To have Claude Code staff the team for you, install the PM skill from the frens
-checkout. In a new Claude Code session in Rex, enter
-`/frens:frens 2 Find one gap in our getting-started instructions. Report findings only.`
-The playbook asks the PM to split the work and coordinate the frens.
-[Local plugin setup](plugins/frens/README.md) · [PM playbook](plugins/frens/skills/frens/SKILL.md)
-
-To run that team directly, open the project you want to inspect in a Rex
-agent pane. Run these commands from that pane, which will be the PM. Both
-frens use Claude Code (`cc`) and keep its normal command approval prompts.
+In a Rex agent pane, open the repository you want reviewed. Ask the agent to
+run these commands. That pane becomes the project manager (PM).
 
 ```sh
-frens init "Find one gap in our getting-started instructions"
+frens init "Check whether a newcomer can follow our README"
 frens add reader --harness cc --approvals manual \
-  --brief "Read only. Report the first unclear README step with frens done."
+  --brief "Read only. Report the first unclear setup step with frens done."
 frens add checker --harness cc --approvals manual \
-  --brief "Read only. Check setup steps against source. Report with frens done."
+  --brief "Read only. Check the setup commands against source. Report with frens done."
 frens roster
 ```
 
-Rex opens a team tab with a channel, a hub, and the two teammate panes. The PM
-stays in its original pane. `frens inbox` shows replies and completion reports.
-Once both roles show `done` in the roster, the PM can summarize their findings
-and run `frens end` to close the tab and keep the log.
+Rex opens a team tab. Watch the channel there, or return to the PM pane and
+run `frens inbox` to read the reports as they arrive. When both roles show
+`done` in the roster, run `frens end` to close the tab. The log stays on disk.
 
-`frens add` also supports Codex, OpenCode, and a shell. The default approval
-mode is `auto` for unattended work. In this mode Claude Code skips permission
-prompts and Codex runs with full filesystem access and approvals disabled.
-Use `--approvals manual` to keep the harness's own approval behavior.
+**Using the Claude Code plugin?** Install the PM skill, then enter
+`/frens:frens 2 Review the README setup steps and report findings only.` in
+a new Claude Code session in Rex. The skill briefs the teammates for you.
+[Plugin setup](plugins/frens/README.md)
 
-## Shipping changes through review
+## Ship a change through review
 
-For a governed run, use a repository with a protected target branch and
-required CI checks. Give the team Git access and an authenticated PR tool such
-as the GitHub CLI. GitHub enforces the repository rules. The PM and reviewer
-carry out the following workflow.
+For code changes, start from an up-to-date target branch. Give writers Git
+access and a way to open pull requests, such as an authenticated GitHub CLI.
+Configure branch protection and required checks on GitHub. The team handles
+the handoffs, and GitHub enforces the repository's merge rules.
 
-1. **Assign one change per PR.** Start the run from an up-to-date checkout.
-   Use `frens add parser --worktree --brief "Implement the parser change and open a PR"`
-   for a writer. Each local writer gets its own checkout and branch based on
-   the current HEAD. A reviewer who only reads PRs can share the PM's checkout.
-2. **Make the handoff explicit.** The writer implements its slice, rebases on
-   the target branch, runs local checks, and opens a PR. It sends the number to
-   the reviewer with a message such as `frens say reviewer "PR #42 is ready"`.
-3. **Review the diff.** The reviewer records a verdict on the PR and tells the
-   PM. The writer addresses findings and asks for another review. If everyone
-   shares a GitHub identity, the reviewer can leave a verdict in a comment.
-   A repository that requires formal approval needs an eligible reviewer.
-4. **Merge on green.** The PM checks that the verdict covers the current diff,
-   the required CI checks pass, and branch protection permits the merge.
-   The PM merges, then the writer marks its slice complete with
-   `frens done "Parser change merged in #42"`. If the next PR must be up to
-   date, its writer rebases and reruns the checks.
+1. **Give each writer a worktree.** For example, run
+   `frens add parser --worktree --approvals manual --brief "Implement the parser change, test it, and open a PR."`
+   A review-only teammate can use the lead's checkout.
+2. **Pause before a shared decision.** If the parser needs a new date format,
+   the writer sends the proposal with `frens say lead "Use ISO dates in the parser output."`
+   and runs `frens gate date-format --schema`. The PM reviews the proposal and
+   runs `frens release parser date-format` to proceed or
+   `frens rebuild parser "Keep the existing date format."` to change direction.
+3. **Hand off a pull request.** The writer runs local checks, opens the PR,
+   and sends its number with `frens say reviewer "PR #42 is ready."` The
+   reviewer records findings or a verdict on the PR. After any fixes, the
+   reviewer checks the revised diff. A team sharing one GitHub account can use
+   a verdict comment. Formal approval requires an eligible reviewer.
+4. **Land the reviewed change.** The PM checks the verdict and required CI
+   results for the current revision before merging. Once it lands, the writer
+   runs `frens done "Parser change merged in #42."`
 
-## Knowing when the PM is needed
+## Reference
 
-| When | In the fren's pane | What the PM sees |
+### Work with the team
+
+| From the pane | Command | Result |
 | --- | --- | --- |
-| A decision is missing | `frens blocked "Which date format should the parser accept?"` | The reason in the lead's inbox and `blocked` in the roster. |
-| The answer arrives | `frens working` | The roster returns to `working`. |
-| A planned checkpoint is reached | `frens gate date-format --schema` | An inbox message and a roster status of `gated:date-format`. The command waits for a decision. |
-| The slice is finished | `frens done "Date parser merged"` | A completion summary in the inbox and `done` in the roster. |
+| Any role | `frens roster` | See each teammate's assignment, harness, pane, and status. |
+| Any role | `frens channel --tail 10` | See the roster and the last ten channel lines. |
+| Any role | `frens say all "The parser now accepts ISO dates."` | Send a message to the other teammates. |
+| Teammate | `frens blocked "Which date format should we accept?"` | Mark the role blocked and send the question to the PM's inbox. Use `frens working` to resume. |
+| PM | `frens inbox` | Read unread messages and completion reports. Use `--peek` to keep them unread. |
+| PM | `frens wait --for done,lead,blocked,gated` | Wait for a teammate's completion, message to the lead, blocker, or gate. A timeout exits with status 3. |
+| Any role | `frens note date-format ISO` | Save a decision for teammates added later. Read it with `frens recall date-format`. |
+| Any role | `frens put sample.json` | Print a handle to share with a teammate, who can pass it to `frens get` to read the original bytes. |
 
-The PM can read `frens inbox` for unread events, including messages addressed
-with `frens say lead "Ready for review"`. Reading advances the cursor. Use `frens inbox --peek`
-to leave it in place. To wait for a completion, message to the lead, blocker,
-or gate, run the following in the PM pane.
+By default, `wait` watches for new events and skips the caller's own records.
+Use `frens wait --for lead --recent 10` to look back ten seconds for a reply
+before waiting for a new one.
 
-```sh
-frens wait --for done,lead,blocked,gated
-```
+### Choose a harness and working directory
 
-By default, `wait` watches for new events and skips the caller's own messages.
-If a reply might already have landed, `frens wait --for lead --recent 10`
-looks back ten seconds before waiting. It can return the same line twice,
-and its time-of-day stamps can match a prior day on a multiday run. A match
-prints the channel line. A timeout exits with status 3. Check `frens roster` for current status and `frens log`
-for the conversation.
+`frens add` can launch Claude Code (`cc`), Codex (`codex`), OpenCode
+(`opencode`), or Bash (`sh`). The quickstart uses `--approvals manual` to
+keep the harness's normal command approval behavior. The default is
+`--approvals auto` for unattended work. Claude Code skips permission prompts
+in that mode, and Codex runs with full filesystem access and approvals disabled.
 
-At the checkpoint above, the PM can run `frens release parser date-format`
-after reviewing the proposed schema. Including the name guards against
-clearing the wrong gate. To change direction, use
-`frens rebuild parser "Keep the existing ISO date format and update the tests"`.
-This releases the gate and returns the instruction to the waiting fren. If
-the gate times out, the fren reports itself blocked.
+By default, teammates share the run's working directory. For a local writer,
+`--worktree` creates branch `frens/<role>` from the checkout's current HEAD
+in `~/.frens/worktrees/<run>-<role>`. Use a role whose branch name is available.
 
-## Worktrees and cleanup
+The hub records each team message in the channel before queuing pane
+delivery. The PM reads incoming messages from its inbox. Run state, gate
+records, and shared files live under `~/.frens/<run>`. The `--host HOST` option on `frens add`
+places a pane on another Rex host. Message delivery stays on one Rex server.
+Remote panes need access to the run directory to read team state, and their
+host owns their cleanup.
 
-`--worktree` starts the role on branch `frens/<role>` in
-`~/.frens/worktrees/<run>-<role>`. Without it, the role starts in the run's
-working directory by default. This makes a shared checkout convenient for
-read-only work. Worktree creation is local to the host.
+### Close a run and reclaim worktrees
 
-Once a writer reports `done` and has finished using its checkout, the PM can
-run `frens cleanup --role parser` to reclaim just that role's worktree while
-the rest of the team continues. Cleanup lists the worktrees and recorded
-panes it will affect. It keeps a checkout when Git reports uncommitted changes
-(including untracked, non-ignored files) or when no remote-tracking branch
-contains its HEAD. Ordinary cleanup keeps the local branch.
+Once a writer reports `done` and leaves its checkout, the PM can run
+`frens cleanup --role parser` while the rest of the team works. Cleanup
+removes a worktree only when Git reports it clean and a remote-tracking
+branch contains its HEAD. Ordinary cleanup keeps the local branch.
 
-Each fren's `done` is also its final acknowledgment. If any roster member
-has yet to finish, `frens end` names the outstanding roles and leaves the tab
-open. Once everyone is done, run it again to close the local team tab. The log
-and any remaining worktrees stay available for review.
+After all teammates report `done`, `frens end` closes the local team tab and
+keeps the run and remaining worktrees. Use `frens runs` to find a run ID,
+`frens log --run ID` to read its history, and `frens cleanup --run ID` to
+reclaim its finished worktrees. To discard the run, including its recorded
+worktrees and branches, use `frens rm ID`.
 
-Use `frens runs` to find a closed run's ID. `frens log --run ID` reads the
-conversation, and `frens cleanup --run ID` reclaims the remaining clean,
-pushed worktrees. `frens rm ID` discards the run, including its recorded
-worktrees and branches.
-
-## How the team communicates
-
-Each teammate receives its run ID, role, and hub address when it starts. A
-`frens say` travels over Rex to the team's hub. The hub is the single writer
-for channel events, roster updates, shared notes, and inbox entries during
-the run. It records a message before queuing delivery to the recipient's pane.
-The PM reads its inbox or the channel, so incoming messages leave its terminal
-input alone.
-
-- **Catch up.** `frens channel --tail 10` shows the roster and the last ten
-  channel lines. `frens log` prints the plain log.
-- **Share a decision.** `frens note date-format ISO` pins a fact for later
-  teammates' briefs. Read it with `frens recall date-format`.
-- **Share a file.** `frens put sample.json` returns a content-based handle.
-  A teammate with access to the same run directory can read the original bytes
-  with `frens get "$handle"`, using the handle it received.
-
-Gate records and payloads live in the run directory and are accessed directly
-by clients. For remote placement, `frens add` accepts `--host` to launch a
-pane on another Rex host. Remote teammates need access to the run directory
-to read team state. Cross-server delivery is unsupported. Close remote panes
-on their host.
-
-See `frens --help` for the command list and `frens add -h` for launch options.
+Run `frens --help` for the command list or `frens add -h` for launch options.
+[PM playbook](plugins/frens/skills/frens/SKILL.md) · [CLI versions](docs/versioning.md)
