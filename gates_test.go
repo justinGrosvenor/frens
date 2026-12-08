@@ -52,10 +52,10 @@ func TestGatePingLineMatchesExistingWaiters(t *testing.T) {
 		g := GateRecord{Role: "gates", Name: "schema-check", Kind: kind}
 		// The exact channel line the drain writes for `say gates lead <ping>`.
 		line := "gates → lead: " + gatePingLine(g)
-		if !waitMatch([]string{"blocked"}, line) {
+		if !waitMatch([]string{"blocked"}, line, "lead") {
 			t.Errorf("kind %q: gate ping not caught by --for blocked: %q", kind, line)
 		}
-		if !waitMatch([]string{"lead"}, line) {
+		if !waitMatch([]string{"lead"}, line, "lead") {
 			t.Errorf("kind %q: gate ping not caught by --for lead: %q", kind, line)
 		}
 	}
@@ -71,7 +71,7 @@ func TestGateTimeoutNote(t *testing.T) {
 	// It must satisfy the existing `blocked` matcher once the hub records it as a
 	// blocked status ("<role> is blocked: <note>"), so a timed-out gate is still
 	// catchable by `frens wait --for blocked`.
-	if !waitMatch([]string{"blocked"}, "gates is blocked: "+note) {
+	if !waitMatch([]string{"blocked"}, "gates is blocked: "+note, "lead") {
 		t.Errorf("timeout note not caught by --for blocked: %q", note)
 	}
 }
@@ -265,7 +265,7 @@ esac
 	channel := readFileString(t, channelPath(r))
 	var sawCatchable bool
 	for _, line := range strings.Split(channel, "\n") {
-		if strings.Contains(line, "→ lead:") && waitMatch([]string{"blocked"}, line) {
+		if strings.Contains(line, "→ lead:") && waitMatch([]string{"blocked"}, line, "lead") {
 			sawCatchable = true
 		}
 	}

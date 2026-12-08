@@ -1092,8 +1092,43 @@ func TestWaitMatch(t *testing.T) {
 		{[]string{"gated"}, "probe is gated:schema-check (now proceeding)", false},
 	}
 	for _, tc := range cases {
-		if got := waitMatch(tc.kinds, tc.line); got != tc.want {
+		// me="" — these cases exercise the kind logic, not self-exclusion, and the
+		// lines are authored by roles other than the (unresolved) caller anyway.
+		if got := waitMatch(tc.kinds, tc.line, ""); got != tc.want {
 			t.Errorf("waitMatch(%v, %q) = %v, want %v", tc.kinds, tc.line, got, tc.want)
+		}
+	}
+}
+
+// A waiter is never woken by its OWN channel echo. This is what keeps `wait
+// --for lead` from returning instantly on the caller's own "me → lead:" line
+// (which the hub writes a beat after the say), and it must hold for every kind
+// and both with and without channel.log's stamp. me=="" (unresolved caller)
+// disables the exclusion, and authorship is an exact first-field match, never a
+// prefix.
+func TestWaitMatchExcludesSelfAuthored(t *testing.T) {
+	cases := []struct {
+		name  string
+		kinds []string
+		line  string
+		me    string
+		want  bool
+	}{
+		{"own say to lead", []string{"lead"}, "coms → lead: PR #19 ready", "coms", false},
+		{"own say to lead, stamped", []string{"lead"}, "[12:34:56] coms → lead: PR #19 ready", "coms", false},
+		{"other's say to lead", []string{"lead"}, "coms → lead: PR #19 ready", "state", true},
+		{"own blocked", []string{"blocked"}, "coms is blocked: stuck on rebase", "coms", false},
+		{"own done", []string{"done"}, "[done:coms] shipped", "coms", false},
+		{"own done, stamped", []string{"done"}, "[12:34:56] [done:coms] shipped", "coms", false},
+		{"other's done", []string{"done"}, "[done:state] shipped", "coms", true},
+		{"own line excluded even for any", []string{"any"}, "coms noted plan: do X", "coms", false},
+		{"other's line still matches any", []string{"any"}, "state → all: fyi", "coms", true},
+		{"unresolved caller disables exclusion", []string{"lead"}, "coms → lead: hi", "", true},
+		{"authorship is exact, not a prefix", []string{"lead"}, "coms → lead: hi", "co", true},
+	}
+	for _, tc := range cases {
+		if got := waitMatch(tc.kinds, tc.line, tc.me); got != tc.want {
+			t.Errorf("%s: waitMatch(%v, %q, me=%q) = %v, want %v", tc.name, tc.kinds, tc.line, tc.me, got, tc.want)
 		}
 	}
 }
@@ -1106,13 +1141,13 @@ func TestWaitMatchGatedPinsPingShape(t *testing.T) {
 	for _, kind := range []string{"schema", "rebuild", "plain"} {
 		g := GateRecord{Role: "gates", Name: "schema-check", Kind: kind}
 		ping := "[12:34:56] gates → lead: " + gatePingLine(g) // the drain's say-to-lead record
-		if !waitMatch([]string{"gated"}, ping) {
+		if !waitMatch([]string{"gated"}, ping, "lead") {
 			t.Errorf("kind %q: real gate ping not caught by --for gated: %q", kind, ping)
 		}
 	}
 	// The roster status record the drain's status case writes for "gated:<name>".
 	roster := "[12:34:56] gates is gated:schema-check"
-	if !waitMatch([]string{"gated"}, roster) {
+	if !waitMatch([]string{"gated"}, roster, "lead") {
 		t.Errorf("real gated roster line not caught by --for gated: %q", roster)
 	}
 }
