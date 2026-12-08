@@ -623,6 +623,67 @@ func TestChunkEvictsOldest(t *testing.T) {
 	}
 }
 
+// TestCompletedChunkSurvivesEviction guards fix 1: a chunked message whose final
+// frame has just arrived must be reassembled and delivered, never evicted.
+// boundChunks() used to run BEFORE the completeness check, so a just-completed
+// message that happened to be the oldest in-flight entry could be silently
+// dropped the moment the buffer went over a bound. Both bounds are exercised.
+func TestCompletedChunkSurvivesEviction(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	r := Run{Run: "spare-completed"}
+	if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- count pressure: more than maxReasmMsgs interleaved streams ----------
+	// Open maxReasmMsgs streams that only ever receive seq 0, so they stay in
+	// flight, then push one more stream that arrives complete in a single frame.
+	// That frame takes the buffer over the count cap, so eviction fires — it must
+	// drop nothing, because the just-completed message leaves on its own and the
+	// maxReasmMsgs genuinely-in-flight streams are still within the cap.
+	pending := map[string][]pendingMsg{}
+	chunks := map[string]*chunkReasm{}
+	for i := 0; i < maxReasmMsgs; i++ {
+		frame := fmt.Sprintf("chunk pending-%02d 0 2 %s", i, b64("note qa design "))
+		drainLine(r, nil, pending, chunks, frame)
+	}
+	if len(chunks) != maxReasmMsgs {
+		t.Fatalf("setup: %d streams in flight, want %d", len(chunks), maxReasmMsgs)
+	}
+	countLine := "note qa count-key " + b64("counted")
+	drainLine(r, nil, pending, chunks, "chunk done-count 0 1 "+b64(countLine))
+	if got := loadNotes(r)["count-key"].Value; got != "counted" {
+		t.Fatalf("completed message dropped under count pressure: note = %q", got)
+	}
+	if len(chunks) != maxReasmMsgs {
+		t.Fatalf("completing a full-buffer message evicted an in-flight stream: %d left, want %d", len(chunks), maxReasmMsgs)
+	}
+
+	// --- byte pressure: the just-completed message is the OLDEST entry -------
+	// The direct regression. "complete-me" arrives first (oldest), a big filler
+	// then takes most of the byte budget, and complete-me's large final frame
+	// tips the total over maxReasmBytes. Pre-fix, boundChunks evicted the oldest
+	// — complete-me itself — before the completeness check could deliver it.
+	pending = map[string][]pendingMsg{}
+	chunks = map[string]*chunkReasm{}
+	value := strings.Repeat("payload ", 40000) // ~320 KB; its base64 is larger
+	full := "note qa big-key " + b64(value)
+	head, tail := full[:20], full[20:] // split so the big part lands last
+	fillerLen := maxReasmBytes - len(full) + 1
+	if fillerLen <= 0 {
+		t.Fatalf("test sizing: filler %d bytes (full=%d, cap=%d)", fillerLen, len(full), maxReasmBytes)
+	}
+	filler := strings.Repeat("x", fillerLen)
+
+	drainLine(r, nil, pending, chunks, "chunk complete-me 0 2 "+b64(head))
+	time.Sleep(time.Millisecond) // make complete-me strictly oldest on coarse clocks
+	drainLine(r, nil, pending, chunks, "chunk filler 0 2 "+b64(filler))
+	drainLine(r, nil, pending, chunks, "chunk complete-me 1 2 "+b64(tail))
+	if got := loadNotes(r)["big-key"].Value; got != value {
+		t.Fatalf("completed oldest message dropped under byte pressure: got %d bytes, want %d", len(got), len(value))
+	}
+}
+
 func TestDrainContinuesAfterDeliveryFailure(t *testing.T) {
 	previousDelay := deliverDelayDur
 	deliverDelayDur = 0 // the fake Rex has no TUI to wait for

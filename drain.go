@@ -260,21 +260,28 @@ func drainChunk(r Run, members []Member, pending map[string][]pendingMsg, chunks
 		st.parts[seq] = part
 		st.bytes += len(part)
 	}
+	// Completeness is checked BEFORE eviction. A message whose final frame has
+	// just arrived is reassembled, removed from the buffer, and delivered
+	// immediately, so boundChunks can never drop it — not even when it is the
+	// oldest in-flight entry and this very frame (a 65th stream, say) pushes the
+	// buffer past maxReasmMsgs. Running eviction first, as the code used to, could
+	// silently evict a fully received message. Removing the completed entry also
+	// returns the buffer to within its bounds — it only ever grew by this one
+	// frame — so no eviction is needed on this path.
+	if len(st.parts) >= st.total {
+		var sb strings.Builder
+		for i := 0; i < st.total; i++ {
+			sb.WriteString(st.parts[i])
+		}
+		delete(chunks, id)
+		fmt.Printf("· chunk %s complete (%d parts, %d bytes)\n", id, st.total, sb.Len())
+		return drainLine(r, members, pending, chunks, sb.String())
+	}
+	// Still incomplete: enforce the reassembly-buffer bounds, which may evict the
+	// oldest in-flight message (possibly this one, if its frames alone exceed the
+	// byte cap). Then wait for the remaining frames.
 	boundChunks(r, chunks)
-	if chunks[id] == nil {
-		// This message alone exceeded the byte cap and was just evicted.
-		return members
-	}
-	if len(st.parts) < st.total {
-		return members // still waiting on more frames
-	}
-	var sb strings.Builder
-	for i := 0; i < st.total; i++ {
-		sb.WriteString(st.parts[i])
-	}
-	delete(chunks, id)
-	fmt.Printf("· chunk %s complete (%d parts, %d bytes)\n", id, st.total, sb.Len())
-	return drainLine(r, members, pending, chunks, sb.String())
+	return members
 }
 
 // boundChunks drops the oldest in-flight chunked message (noting it on the
