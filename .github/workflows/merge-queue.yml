@@ -49,6 +49,10 @@ permissions:
 
 jobs:
   queue:
+    # Defense in depth on top of the base-only triggers and the base-restricted environment:
+    # only ever run the processor from the base branch's own ref, so a workflow_dispatch of any
+    # other ref can never run it. Keep this ref in sync with BASE below (refs/heads/<base>).
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     # Base-restricted environment: store MERGE_QUEUE_TOKEN as an environment secret in this
     # environment and restrict its deployment branches to the base branch only. Then the

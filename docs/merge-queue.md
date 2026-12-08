@@ -62,13 +62,21 @@ when the queue workflow is added, not before.
      - Processor-code provenance: pin the workflow checkout to the base ref so the processor
        code also comes from the base, never from PR head content. PR code is exercised solely by
        the ordinary CI workflow, which does not hold the queue token.
-   - Store the token where only base runs can read it: a base-restricted ENVIRONMENT secret (an
-     environment whose deployment branches are limited to the base branch), referenced by a job
-     that names that environment. A repository-level secret is readable by every same-repo
-     workflow, including a PR-added one, so use it only where every same-repo workflow author is
-     already trusted with the credential. Base-restricted environments and environment secrets
-     are available on all plans for public repos and on Pro, Team, and Enterprise for private
-     repos.
+   - REQUIRE the write token as an ENVIRONMENT secret on a protected environment whose deployment
+     branches are limited to the base branch (for example `environment: merge-queue` restricted to
+     `main`), referenced by the processor job. Do NOT use a plain repository secret: a repository
+     secret is readable by every same-repo workflow run, so a PR could add a second workflow that
+     reads it. A base-restricted environment secret is not, because GitHub evaluates the
+     environment's branch rule against the EXECUTION ref, which for a `pull_request` is
+     `refs/pull/N/merge` (never the base), so the environment and its secret are denied to any PR
+     run. (This execution-ref evaluation shipped on 2025-12-08, announced 2025-11-07:
+     https://github.blog/changelog/2025-11-07-actions-pull_request_target-and-environment-branch-protections-changes/
+     On GitHub Enterprise Server, verify the deployed behavior rather than infer it from the
+     announcement.) Base-restricted environments and environment secrets are available on all
+     plans for public repos and on Pro, Team, and Enterprise for private repos. If a target
+     cannot use environments, do not claim token isolation: instead limit same-repo push access to
+     trusted collaborators and add a CODEOWNERS rule on `.github/workflows` so workflow changes
+     require review, and document that as a trust prerequisite.
 
 3. Check alignment, where branch protection is used (point `--check` at ONE aggregate gate):
    - Where branch protection requires checks, `--check` MUST name one required status that is
