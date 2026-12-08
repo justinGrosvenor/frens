@@ -134,16 +134,189 @@ func cleanupRunWorktrees(r Run, force bool) []string {
 	return log
 }
 
+// worktreeRisk describes work in a worktree that teardown must not silently
+// destroy, derived from read-only git queries against the checkout.
+type worktreeRisk struct {
+	dirty    bool   // uncommitted: tracked modifications or untracked files present
+	unpushed bool   // commits reachable from HEAD that are on no remote ref
+	reason   string // what would be lost, e.g. "uncommitted changes + 2 unpushed commit(s)"; "" when safe
+}
+
+func (w worktreeRisk) unsafe() bool { return w.dirty || w.unpushed }
+
+// inspectWorktree runs read-only git on a checkout and reports whether removing
+// it would destroy work. A worktree is unsafe when it has uncommitted changes
+// (`git status --porcelain` is non-empty — this includes untracked files) or
+// commits reachable from HEAD that are on no remote (`rev-list --count HEAD
+// --not --remotes` > 0). The second guard is the one `git worktree remove`
+// itself lacks: a committed-but-unpushed branch looks "clean" to git, so a
+// forced removal plus `branch -D` would delete it and lose the commits for good
+// — the retro incident. A checkout whose directory is already gone is safe
+// (nothing to lose). Any git failure is treated as unsafe: refuse rather than
+// risk silently destroying work. It never mutates the worktree.
+func inspectWorktree(path string) worktreeRisk {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return worktreeRisk{} // already gone; nothing to lose
+	}
+	var parts []string
+	w := worktreeRisk{}
+	if out, err := exec.Command("git", "-C", path, "status", "--porcelain").Output(); err != nil {
+		return worktreeRisk{dirty: true, unpushed: true, reason: "git status failed — refusing to risk it"}
+	} else if strings.TrimSpace(string(out)) != "" {
+		w.dirty = true
+		parts = append(parts, "uncommitted changes")
+	}
+	if out, err := exec.Command("git", "-C", path, "rev-list", "--count", "HEAD", "--not", "--remotes").Output(); err != nil {
+		return worktreeRisk{dirty: w.dirty, unpushed: true, reason: "git rev-list failed — refusing to risk it"}
+	} else if n := strings.TrimSpace(string(out)); n != "" && n != "0" {
+		w.unpushed = true
+		parts = append(parts, n+" unpushed commit(s)")
+	}
+	if len(parts) > 0 {
+		w.reason = strings.Join(parts, " + ")
+	}
+	return w
+}
+
+// cleanupDecision is the plan for one recorded worktree: whether cleanup may
+// remove it, and if not, why it is being kept.
+type cleanupDecision struct {
+	meta   worktreeMeta
+	remove bool
+	reason string // why kept, when !remove
+}
+
+// planCleanup decides, per recorded worktree, whether cleanup may remove it.
+// risks maps role -> worktreeRisk from inspectWorktree. A worktree is removed
+// only when it holds no uncommitted or unpushed work; that work-safety guard is
+// absolute and is NOT overridable by --force (discarding a whole run's work is
+// `frens rm`, a separate deliberate command). Pure, so the policy is unit-tested
+// without touching git.
+func planCleanup(wts []worktreeMeta, risks map[string]worktreeRisk) []cleanupDecision {
+	out := make([]cleanupDecision, 0, len(wts))
+	for _, m := range wts {
+		if risk := risks[m.role]; risk.unsafe() {
+			out = append(out, cleanupDecision{meta: m, remove: false, reason: risk.reason})
+		} else {
+			out = append(out, cleanupDecision{meta: m, remove: true})
+		}
+	}
+	return out
+}
+
+// allDone reports whether every roster member is `done` — the gate cleanup must
+// clear before it removes anything without --force. The second return lists the
+// not-done members as "role(status)" for the refusal message. An empty roster
+// is done (nothing in flight). Pure.
+func allDone(members []Member) (bool, []string) {
+	var pending []string
+	for _, m := range members {
+		if m.Status != "done" {
+			pending = append(pending, fmt.Sprintf("%s(%s)", m.Role, m.Status))
+		}
+	}
+	return len(pending) == 0, pending
+}
+
+// cmdCleanup removes the run's fren worktrees without ever silently destroying
+// live or unfinished work. Two independent guards:
+//
+//	done-gate   : without --force, every fren must be `done`. --force skips the
+//	              gate but only together with --yes (the explicit confirmation).
+//	work-safety : absolute — a worktree with uncommitted or unpushed work is
+//	              always kept and reported, never removed. (Use `frens rm` to
+//	              throw a whole run away.)
+//
+// Before touching anything it prints the plan: the panes whose cwd it will
+// remove, and the worktrees it is keeping with the reason each would lose work.
 func cmdCleanup(args []string) {
-	_, fl := parse(args, "force")
-	mustFlags(fl, "run", "force")
+	_, fl := parse(args, "force", "yes")
+	mustFlags(fl, "run", "force", "yes")
 	r := loadRun(fl["run"])
-	log := cleanupRunWorktrees(r, fl["force"] == "true")
-	if len(log) == 0 {
+	force := fl["force"] == "true"
+	yes := fl["yes"] == "true"
+
+	wts := readWorktrees(r)
+	if len(wts) == 0 {
 		fmt.Println("no worktrees to clean up")
 		return
 	}
-	for _, l := range log {
-		fmt.Println(l)
+
+	// Guard 1: the done-gate.
+	members := loadRoster(r)
+	done, pending := allDone(members)
+	if !done {
+		if !force {
+			fmt.Printf("refusing to clean up: %d fren(s) not done: %s\n", len(pending), strings.Join(pending, ", "))
+			fmt.Printf("wait for them to finish, or force past the gate:  frens cleanup --run %s --force --yes\n", r.Run)
+			return
+		}
+		if !yes {
+			fmt.Printf("--force would clean up with %d fren(s) still not done: %s\n", len(pending), strings.Join(pending, ", "))
+			fmt.Printf("re-run with --yes to confirm:  frens cleanup --run %s --force --yes\n", r.Run)
+			return
+		}
+		fmt.Printf("--force --yes: proceeding past the done-gate (%d not done: %s)\n", len(pending), strings.Join(pending, ", "))
 	}
+
+	// Guard 2 (absolute): inspect every worktree before removing anything.
+	risks := make(map[string]worktreeRisk, len(wts))
+	for _, m := range wts {
+		risks[m.role] = inspectWorktree(m.path)
+	}
+	plan := planCleanup(wts, risks)
+
+	blockOf := make(map[string]string, len(members))
+	for _, mem := range members {
+		blockOf[mem.Role] = mem.Block
+	}
+	var toRemove, toKeep []cleanupDecision
+	for _, d := range plan {
+		if d.remove {
+			toRemove = append(toRemove, d)
+		} else {
+			toKeep = append(toKeep, d)
+		}
+	}
+
+	// Pre-flight: say what will be removed (and which pane's cwd that is) and
+	// what is being kept, BEFORE any destructive call.
+	if len(toRemove) > 0 {
+		fmt.Printf("will remove %d worktree(s) (clean + pushed):\n", len(toRemove))
+		for _, d := range toRemove {
+			fmt.Printf("  - %s  %s  (pane %s)\n", d.meta.role, d.meta.path, paneLabel(blockOf[d.meta.role]))
+		}
+	}
+	if len(toKeep) > 0 {
+		fmt.Printf("keeping %d worktree(s) with work that would be lost:\n", len(toKeep))
+		for _, d := range toKeep {
+			fmt.Printf("  ! %s  %s  — %s\n", d.meta.role, d.meta.path, d.reason)
+		}
+	}
+
+	// Execute: remove only the safe worktrees. Never git-force here (safety is
+	// enforced above, not by git's own refusal); delete branches only under
+	// --force, preserving the prior branch-handling contract.
+	removed := 0
+	for _, d := range toRemove {
+		if err := removeWorktree(d.meta.root, d.meta.path, d.meta.branch, force, false); err != nil {
+			fmt.Printf("  ! kept %s (%s): %v\n", d.meta.role, d.meta.path, err)
+			continue
+		}
+		_ = os.Remove(filepath.Join(worktreeIndexDir(r), d.meta.role))
+		removed++
+	}
+	fmt.Printf("removed %d worktree(s); kept %d\n", removed, len(wts)-removed)
+	if len(toKeep) > 0 {
+		fmt.Printf("kept work is intact on its branch; discard the whole run with:  frens rm %s\n", r.Run)
+	}
+}
+
+// paneLabel renders a roster Block for the cleanup pre-flight, naming the empty
+// case rather than printing a bare "pane ".
+func paneLabel(block string) string {
+	if block == "" {
+		return "none recorded"
+	}
+	return block
 }

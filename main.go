@@ -433,7 +433,8 @@ func cmdEnd(args []string) {
 		for _, m := range wts {
 			fmt.Printf("  %s  %s  (branch %s)\n", m.role, m.path, m.branch)
 		}
-		fmt.Printf("remove them:  frens cleanup --run %s --force   (or frens rm %s)\n", r.Run, r.Run)
+		fmt.Printf("reclaim finished ones:  frens cleanup --run %s   (keeps any uncommitted/unpushed work)\n", r.Run)
+		fmt.Printf("discard the whole run:  frens rm %s\n", r.Run)
 	}
 	if r.Window != "" {
 		rexOut("window", "close", r.Window)
@@ -638,7 +639,7 @@ var usage = map[string]string{
 	"log":     "frens log [--tail N] [--run ID]",
 	"channel": "frens channel [--tail N] [--run ID]   (coloured channel view; dev-console)",
 	"roster":  "frens roster [--run ID]",
-	"cleanup": "frens cleanup [--force] [--run ID]   (remove the run's fren worktrees; --force discards dirty + deletes branches)",
+	"cleanup": "frens cleanup [--run ID] [--force --yes]   (remove finished frens' worktrees; always keeps uncommitted/unpushed work; --force --yes skips the all-done gate)",
 	"end":     "frens end [--run ID]",
 	"rm":      "frens rm <run-id>",
 	"runs":    "frens runs",
