@@ -214,6 +214,7 @@ type Run struct {
 	HubBlock     string `json:"hub_block"`
 	LeadBlock    string `json:"lead_block"`
 	LastBlock    string `json:"last_block"`
+	Splits       int    `json:"splits"`
 }
 
 type Member struct {

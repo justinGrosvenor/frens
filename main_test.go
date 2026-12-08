@@ -778,6 +778,15 @@ func TestSubmitDelay(t *testing.T) {
 	}
 }
 
+func TestSplitDirFor(t *testing.T) {
+	want := []string{"right", "below", "right", "below", "right"}
+	for n, w := range want {
+		if got := splitDirFor(n); got != w {
+			t.Errorf("splitDirFor(%d) = %q, want %q", n, got, w)
+		}
+	}
+}
+
 func TestSubmitConfirmable(t *testing.T) {
 	for _, h := range []string{"claude", "cc", "codex", "opencode"} {
 		if !submitConfirmable(h) {
