@@ -196,9 +196,9 @@ func formatChannelLine(line string, width int, color bool) string {
 	t, body, ok := splitStamp(line)
 	left := ""
 	if ok {
-		// The stored stamp is dated (stampLayout), but the coloured console shows
-		// time-of-day only so the gutter stays stampWidth-narrow and aligned;
-		// `frens log` prints the raw dated line for anyone who needs the date.
+		// The stored stamp is dated (stampLayout); this coloured view renders only
+		// the time part so the gutter stays stampWidth-narrow and aligned, while the
+		// raw channel.log line keeps the full date (that is what `frens log` prints).
 		left = dim(t.Format("15:04:05"), color) + "  "
 	}
 
