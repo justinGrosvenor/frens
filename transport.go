@@ -223,18 +223,69 @@ const (
 	submitUnobservable                    // unchanged, but the paste can't be located to be sure
 )
 
+// isBoxTop / isBoxBottom recognise the top and bottom borders of a TUI composer
+// box by their corner runes (rounded as claude/codex draw them, or square). Used
+// to isolate the input box from whatever is drawn below it.
+func isBoxTop(line string) bool {
+	return strings.ContainsRune(line, '╭') || strings.ContainsRune(line, '┌')
+}
+func isBoxBottom(line string) bool {
+	return strings.ContainsRune(line, '╰') || strings.ContainsRune(line, '└')
+}
+
+// composerBox returns the bottom-most bordered input box in a capture — the
+// composer — as the lines from its top border to its bottom border, joined.
+// Anything drawn BELOW the box (a status footer, a hint line, a clock or spinner)
+// is excluded, so a footer that changes on Enter without the box changing is not
+// mistaken for a submit. Returns "" when no box is found (a harness that doesn't
+// draw one), so composerState can fall back to the whole-tail compare.
+func composerBox(capture string) string {
+	lines := strings.Split(capture, "\n")
+	bottom := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if isBoxBottom(lines[i]) {
+			bottom = i
+			break
+		}
+	}
+	if bottom < 0 {
+		return ""
+	}
+	top := -1
+	for i := bottom - 1; i >= 0; i-- {
+		if isBoxTop(lines[i]) {
+			top = i
+			break
+		}
+		if isBoxBottom(lines[i]) {
+			break // a second bottom border before a top — malformed, give up
+		}
+	}
+	if top < 0 {
+		return ""
+	}
+	return strings.Join(lines[top:bottom+1], "\n")
+}
+
+// composerRegion is the slice of a capture deliver compares across Enter: the
+// composer input box when the harness draws one (footer excluded), otherwise the
+// bottom-of-screen tail.
+func composerRegion(capture string) string {
+	if box := composerBox(capture); box != "" {
+		return box
+	}
+	return captureTail(capture)
+}
+
 // composerState classifies a pressed Enter by comparing the composer region
 // before it (pre, where the paste was placed) with the region after (post):
 //
 //   - the region changed → submitObserved: a submit always clears the paste and
-//     shifts the screen, so any change means it went. (This is also why the
-//     submitted copy scrolling up into the transcript is not a false "pending".)
-//     Known narrow limit: because *any* change reads as submitted, a composer
-//     whose footer churns on its own (a clock/spinner) could mask a real submit
-//     failure. Telling that apart needs composer-region delineation, not a tail
-//     diff — out of proportion here, and the opposite error (a false "stuck"
-//     alarm) is the one worth avoiding, since the text genuinely does scroll away
-//     on submit.
+//     shifts the screen, so a change in the composer region means it went. (This
+//     is also why the submitted copy scrolling up into the transcript is not a
+//     false "pending".) Comparing the composer BOX region, not the whole tail,
+//     keeps a volatile footer below the box (clock, spinner, "? for shortcuts")
+//     from reading as a submit — the footer-churn leak qa reproduced.
 //   - unchanged and pre still shows the delivered text verbatim → submitPending:
 //     definitively still sitting in the composer, so retry.
 //   - unchanged but the text can't be found → submitUnobservable: e.g. a long or
@@ -243,13 +294,15 @@ const (
 //     handoff rather than silently assuming success — a long paste that failed to
 //     submit is exactly the case submitDelay exists for.
 //
-// Pure and capture-only, so it is unit-testable without a live pane.
+// For a harness that draws no box, composerRegion falls back to the whole tail, so
+// that narrow footer-churn case can still mislead there; the common bordered
+// composers (claude/codex) are covered. Pure and capture-only, so unit-testable.
 func composerState(pre, post, text string) submitState {
-	preTail := captureTail(pre)
-	if captureTail(post) != preTail {
+	preRegion := composerRegion(pre)
+	if composerRegion(post) != preRegion {
 		return submitObserved
 	}
-	if text != "" && strings.Contains(preTail, text) {
+	if text != "" && strings.Contains(preRegion, text) {
 		return submitPending
 	}
 	return submitUnobservable
