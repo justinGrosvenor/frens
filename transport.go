@@ -229,6 +229,12 @@ const (
 //   - the region changed → submitObserved: a submit always clears the paste and
 //     shifts the screen, so any change means it went. (This is also why the
 //     submitted copy scrolling up into the transcript is not a false "pending".)
+//     Known narrow limit: because *any* change reads as submitted, a composer
+//     whose footer churns on its own (a clock/spinner) could mask a real submit
+//     failure. Telling that apart needs composer-region delineation, not a tail
+//     diff — out of proportion here, and the opposite error (a false "stuck"
+//     alarm) is the one worth avoiding, since the text genuinely does scroll away
+//     on submit.
 //   - unchanged and pre still shows the delivered text verbatim → submitPending:
 //     definitively still sitting in the composer, so retry.
 //   - unchanged but the text can't be found → submitUnobservable: e.g. a long or
@@ -263,15 +269,19 @@ func composerState(pre, post, text string) submitState {
 //
 // It uses rexTry, never rexOut: a pane that has closed — or that lives on a host
 // the local rex server can't reach (remote placement) — must not take down the
-// single-writer hub. On a failed send it notes the failure on the channel and
-// returns WITHOUT firing Enter (never submit into a pane the text never reached);
-// a failed Enter is noted too. deliver never dies and never propagates an error,
-// so one dead endpoint can't brick the team — an all/done broadcast loop keeps
-// going past a bad target.
-func deliver(r Run, block, harness, from, msg string) {
+// single-writer hub. On a failed send it notes the failure and returns WITHOUT
+// firing Enter (never submit into a pane the text never reached); a failed Enter
+// is noted too. deliver never dies and never propagates an error, so one dead
+// endpoint can't brick the team — an all/done broadcast loop keeps going past a
+// bad target.
+//
+// deliver reports every channel note through the note sink rather than writing
+// channel.log itself: it runs on the off-thread delivery worker (see drainLoop),
+// and routing notes back to the single writer keeps channel.log single-writer.
+func deliver(block, harness, from, msg string, note func(string)) {
 	text := fmt.Sprintf("[frens %s → you] %s", from, oneline(msg))
 	if _, err := rexTry("send", "-b", block, text); err != nil {
-		channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, err))
+		note(fmt.Sprintf("(delivery to %s failed: %v)", block, err))
 		return
 	}
 	time.Sleep(submitDelay(harness, len(text), deliverDelayDur))
@@ -279,7 +289,7 @@ func deliver(r Run, block, harness, from, msg string) {
 	// No confirmable composer (shell / unknown pane): single best-effort Enter.
 	if !submitConfirmable(harness) {
 		if _, err := rexTry("send-key", "-b", block, "enter"); err != nil {
-			channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, err))
+			note(fmt.Sprintf("(delivery to %s failed: %v)", block, err))
 		}
 		return
 	}
@@ -290,23 +300,23 @@ func deliver(r Run, block, harness, from, msg string) {
 		// Can't capture the pane to confirm — fall back to a single Enter and note
 		// that the handoff is unconfirmed rather than pretending it succeeded.
 		if _, errEnter := rexTry("send-key", "-b", block, "enter"); errEnter != nil {
-			channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, errEnter))
+			note(fmt.Sprintf("(delivery to %s failed: %v)", block, errEnter))
 			return
 		}
-		channelAppend(r, fmt.Sprintf("(delivery to %s unconfirmed: %v)", block, err))
+		note(fmt.Sprintf("(delivery to %s unconfirmed: %v)", block, err))
 		return
 	}
 
 	last := submitUnobservable
 	for attempt := 1; attempt <= maxSubmitAttempts; attempt++ {
 		if _, err := rexTry("send-key", "-b", block, "enter"); err != nil {
-			channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, err))
+			note(fmt.Sprintf("(delivery to %s failed: %v)", block, err))
 			return
 		}
 		time.Sleep(confirmDelayDur)
 		post, err := rexTry("capture", "-b", block, "--trim", "--unwrap")
 		if err != nil {
-			channelAppend(r, fmt.Sprintf("(delivery to %s unconfirmed: %v)", block, err))
+			note(fmt.Sprintf("(delivery to %s unconfirmed: %v)", block, err))
 			return
 		}
 		last = composerState(pre, post, text)
@@ -316,13 +326,13 @@ func deliver(r Run, block, harness, from, msg string) {
 		// submitPending / submitUnobservable: the screen did not change, so the
 		// Enter did not take — try again.
 	}
-	// Exhausted the attempts without the composer clearing. Say so on the channel
-	// so the handoff is never silently lost, distinguishing a paste still visibly
-	// stuck from one we could not observe (e.g. a long line wrapped across rows).
+	// Exhausted the attempts without the composer clearing. Say so via the note
+	// sink so the handoff is never silently lost, distinguishing a paste still
+	// visibly stuck from one we could not observe (e.g. a long line wrapped rows).
 	if last == submitPending {
-		channelAppend(r, fmt.Sprintf("(delivery to %s may not have submitted: composer still shows the message after %d attempts)", block, maxSubmitAttempts))
+		note(fmt.Sprintf("(delivery to %s may not have submitted: composer still shows the message after %d attempts)", block, maxSubmitAttempts))
 	} else {
-		channelAppend(r, fmt.Sprintf("(delivery to %s unconfirmed: no submit observed after %d attempts)", block, maxSubmitAttempts))
+		note(fmt.Sprintf("(delivery to %s unconfirmed: no submit observed after %d attempts)", block, maxSubmitAttempts))
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -915,7 +916,7 @@ exit 0
 				t.Fatal(err)
 			}
 
-			deliver(r, "pane", "codex", "lead", "run the schema check")
+			deliver("pane", "codex", "lead", "run the schema check", func(s string) { channelAppend(r, s) })
 
 			enters := 0
 			if b, err := os.ReadFile(filepath.Join(dir, "enters")); err == nil {
@@ -940,6 +941,86 @@ exit 0
 				t.Errorf("channel missing note %q: %s", tc.wantNote, log)
 			}
 		})
+	}
+}
+
+// TestDrainLoopDeliversOffThread is the fix-3 guard: a slow handoff must not stop
+// the single writer from reading. It drives drainLoop with an injected delivery
+// that blocks, then feeds a following `note` line and asserts the note is written
+// WHILE the delivery is still in flight — proof the drain didn't serialize behind
+// it. It also checks the delivery still happens and that the worker's note routes
+// back to the single writer (channel.log), never written off-thread.
+func TestDrainLoopDeliversOffThread(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	r := Run{Run: "offthread"}
+	if err := os.MkdirAll(filepath.Join(runDir(r.Run), "inbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var delivered []string
+	deliverFn := func(block, harness, from, msg string, note func(string)) {
+		started <- struct{}{}
+		<-release // hold the handoff open so the drain must proceed without it
+		mu.Lock()
+		delivered = append(delivered, block+"|"+msg)
+		mu.Unlock()
+		note("(delivered to " + block + ")")
+	}
+
+	pr, pw := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		drainLoop(r, pr, []Member{{Role: "bob", Harness: "codex", Block: "block-bob"}}, deliverFn)
+		close(done)
+	}()
+
+	// A say to bob starts a delivery that blocks inside deliverFn.
+	if _, err := pw.Write([]byte("say lead bob " + b64("handoff") + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delivery never started")
+	}
+
+	// While that handoff is blocked, a following note must still be processed.
+	if _, err := pw.Write([]byte("note lead k " + b64("v") + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(2 * time.Second)
+	for loadNotes(r)["k"].Value != "v" {
+		select {
+		case <-deadline:
+			t.Fatal("note not processed while a delivery was in flight — the drain blocked on delivery")
+		default:
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
+	// Let the delivery finish, then close stdin and wait for the loop to drain.
+	close(release)
+	pw.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainLoop did not return after stdin closed")
+	}
+
+	mu.Lock()
+	got := append([]string(nil), delivered...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != "block-bob|handoff" {
+		t.Fatalf("delivery = %v, want [block-bob|handoff]", got)
+	}
+	// The worker's note reached channel.log through the single writer, not the
+	// worker goroutine.
+	log, _ := os.ReadFile(channelPath(r))
+	if !strings.Contains(string(log), "(delivered to block-bob)") {
+		t.Errorf("worker note did not reach channel.log via the writer: %s", log)
 	}
 }
 

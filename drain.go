@@ -51,30 +51,99 @@ func harnessFor(members []Member, role string) string {
 	return ""
 }
 
+// dispatcher hands a ready delivery off to whatever will actually type it into
+// the target pane. In the live hub it enqueues onto the off-thread delivery
+// worker (so the single writer never blocks on a slow TUI handoff); tests pass a
+// synchronous one. block/harness/from/msg are the same args deliver takes.
+type dispatcher func(block, harness, from, msg string)
+
+// deliveryQueueDepth bounds the off-thread delivery backlog. A single broadcast
+// fans out to at most the team size (far under this), so dispatch never blocks
+// mid-fan-out and the loop keeps reading; the depth only backstops a sustained
+// cross-message burst, where it applies bounded backpressure rather than growing
+// without limit. notes is sized one larger (deliver emits ≤1 note per handoff),
+// so the worker can always deposit its note without blocking — no deadlock.
+const deliveryQueueDepth = 256
+
 func cmdHubDrain(args []string) {
 	_, fl := parse(args)
 	r := loadRun(fl["run"])
 	members := loadRoster(r)
+	fmt.Printf("frens hub draining run %s — goal: %s\n", r.Run, r.Goal)
+	drainLoop(r, os.Stdin, members, deliver)
+}
+
+// drainLoop is the single-writer coordinator. It is the ONLY goroutine that
+// writes channel.log / roster.json / notes.json / inbox. The slow part of a
+// handoff — typing into a TUI pane and waiting out its submit+confirm (deliver) —
+// runs on a separate worker goroutine, so a long broadcast (say-all, or a done
+// fan-out) never stops the loop from reading its input: before this split the
+// drain blocked for the SUM of every target's submit delay while not reading
+// stdin. The worker reports delivery notes back over a channel, and the loop
+// writes them, so channel.log stays single-writer too. Per-target order is
+// preserved because a single worker drains the queue in FIFO order.
+//
+// deliverFn is injected so a test can drive the loop without a live pane.
+func drainLoop(r Run, in io.Reader, members []Member, deliverFn func(block, harness, from, msg string, note func(string))) {
 	pending := map[string][]pendingMsg{} // messages for roles that have not joined yet
 	chunks := map[string]*chunkReasm{}   // in-flight chunked messages, keyed by msgid
-	fmt.Printf("frens hub draining run %s — goal: %s\n", r.Run, r.Goal)
 
-	// bufio.Reader (not Scanner): no per-line length cap, and a read error on
-	// one line does not have to kill the single writer for the whole team.
-	rd := bufio.NewReader(os.Stdin)
-	for {
-		raw, err := rd.ReadString('\n')
-		if line := strings.TrimSpace(raw); line != "" {
-			members = drainLine(r, members, pending, chunks, line)
+	jobs := make(chan deliveryJob, deliveryQueueDepth)
+	notes := make(chan string, deliveryQueueDepth+1)
+	go func() {
+		for j := range jobs {
+			deliverFn(j.block, j.harness, j.from, j.msg, func(s string) { notes <- s })
 		}
-		if err != nil {
-			if err != io.EOF {
-				fmt.Fprintf(os.Stderr, "frens hub-drain: stdin read error: %v\n", err)
+		close(notes)
+	}()
+	dispatch := func(block, harness, from, msg string) {
+		jobs <- deliveryJob{block: block, harness: harness, from: from, msg: msg}
+	}
+
+	// A reader goroutine turns the blocking stdin read into a channel the loop can
+	// select on alongside delivery notes. bufio.Reader (not Scanner): no per-line
+	// length cap, and a read error on one line does not kill the writer.
+	lines := make(chan string)
+	go func() {
+		rd := bufio.NewReader(in)
+		for {
+			raw, err := rd.ReadString('\n')
+			if line := strings.TrimSpace(raw); line != "" {
+				lines <- line
 			}
-			return
+			if err != nil {
+				if err != io.EOF {
+					fmt.Fprintf(os.Stderr, "frens hub-drain: stdin read error: %v\n", err)
+				}
+				close(lines)
+				return
+			}
+		}
+	}()
+
+	for lines != nil {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				lines = nil // stdin closed; stop selecting it and shut down below
+				continue
+			}
+			members = drainLineDispatched(r, members, pending, chunks, dispatch, line)
+		case note := <-notes:
+			channelAppend(r, note)
 		}
 	}
+	// stdin is closed: let the worker finish the queued deliveries, writing their
+	// notes here (still the single writer), then stop. Closing jobs ends the
+	// worker, which closes notes when the backlog is drained.
+	close(jobs)
+	for note := range notes {
+		channelAppend(r, note)
+	}
 }
+
+// deliveryJob is one handoff queued for the off-thread delivery worker.
+type deliveryJob struct{ block, harness, from, msg string }
 
 // drainLine applies one framed line to the hub state and returns the (possibly
 // updated) member list. It is the only writer of channel/roster/inbox.
@@ -103,7 +172,29 @@ const (
 	maxReasmBytes = 1 << 20 // 1 MiB across all in-flight chunked messages
 )
 
+// drainLine applies one framed line with synchronous, in-line delivery on the
+// calling goroutine. It is retained for callers and tests that drive the drain
+// directly; the live hub uses drainLineDispatched via drainLoop so delivery runs
+// off the single-writer thread. Delivery notes route straight to channelAppend
+// here, which is correct because the caller IS the writer.
 func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks map[string]*chunkReasm, line string) []Member {
+	return drainLineDispatched(r, members, pending, chunks, syncDispatch(r), line)
+}
+
+// syncDispatch delivers in-line on the calling goroutine (the pre-fix behavior),
+// routing each delivery note straight to channelAppend.
+func syncDispatch(r Run) dispatcher {
+	return func(block, harness, from, msg string) {
+		deliver(block, harness, from, msg, func(s string) { channelAppend(r, s) })
+	}
+}
+
+// drainLineDispatched is drainLine with delivery decoupled: instead of typing
+// into panes itself, it hands each delivery to dispatch, which the live hub
+// routes to the off-thread worker. Everything it writes directly
+// (channel/roster/notes/inbox) stays on the caller's goroutine, so when the
+// caller is drainLoop's single writer those files keep their single writer.
+func drainLineDispatched(r Run, members []Member, pending map[string][]pendingMsg, chunks map[string]*chunkReasm, dispatch dispatcher, line string) []Member {
 	f := strings.Fields(line)
 	if len(f) == 0 {
 		// Blank or whitespace-only line. cmdHubDrain already skips these, but
@@ -113,7 +204,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 	}
 	switch f[0] {
 	case "chunk":
-		return drainChunk(r, members, pending, chunks, f, line)
+		return drainChunk(r, members, pending, chunks, dispatch, f, line)
 	case "say":
 		if len(f) < 4 {
 			return members
@@ -135,7 +226,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 			channelAppend(r, fmt.Sprintf("(held for %q until it joins)", to))
 		}
 		for _, t := range targets {
-			deliver(r, t[1], harnessFor(members, t[0]), from, msg)
+			dispatch(t[1], harnessFor(members, t[0]), from, msg)
 			inboxAppend(r, t[0], from, msg)
 		}
 		fmt.Printf("· say %s→%s: %s\n", from, to, oneline(msg))
@@ -164,7 +255,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 		// Flush any messages that arrived for this role before it joined.
 		if queued := pending[role]; len(queued) > 0 {
 			for _, pm := range queued {
-				deliver(r, block, harness, pm.from, pm.msg)
+				dispatch(block, harness, pm.from, pm.msg)
 				inboxAppend(r, role, pm.from, pm.msg)
 			}
 			delete(pending, role)
@@ -184,7 +275,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 		channelAppend(r, fmt.Sprintf("[done:%s] %s", role, summary))
 		inboxAppend(r, "lead", role, "done: "+summary)
 		for _, t := range resolveTargets(r, members, "all", role) {
-			deliver(r, t[1], harnessFor(members, t[0]), role, "[done] "+summary)
+			dispatch(t[1], harnessFor(members, t[0]), role, "[done] "+summary)
 		}
 		fmt.Printf("· done %s: %s\n", role, oneline(summary))
 	case "status":
@@ -229,7 +320,7 @@ func drainLine(r Run, members []Member, pending map[string][]pendingMsg, chunks 
 // as if it had arrived whole. Out-of-order and duplicate seqs are safe (parts is
 // keyed by seq); a bad or inconsistent frame is dropped without corrupting the
 // buffer, which is also bounded (see boundChunks).
-func drainChunk(r Run, members []Member, pending map[string][]pendingMsg, chunks map[string]*chunkReasm, f []string, line string) []Member {
+func drainChunk(r Run, members []Member, pending map[string][]pendingMsg, chunks map[string]*chunkReasm, dispatch dispatcher, f []string, line string) []Member {
 	if len(f) < 5 {
 		return members
 	}
@@ -275,7 +366,7 @@ func drainChunk(r Run, members []Member, pending map[string][]pendingMsg, chunks
 		}
 		delete(chunks, id)
 		fmt.Printf("· chunk %s complete (%d parts, %d bytes)\n", id, st.total, sb.Len())
-		return drainLine(r, members, pending, chunks, sb.String())
+		return drainLineDispatched(r, members, pending, chunks, dispatch, sb.String())
 	}
 	// Still incomplete: enforce the reassembly-buffer bounds, which may evict the
 	// oldest in-flight message (possibly this one, if its frames alone exceed the
