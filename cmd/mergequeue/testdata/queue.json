@@ -1,0 +1,42 @@
+[
+  {
+    "number": 101,
+    "headRefName": "feat-parser",
+    "headRefOid": "1111111111111111111111111111111111111111",
+    "createdAt": "2026-12-07T09:00:00Z",
+    "upToDate": true,
+    "mergeable": "CLEAN",
+    "check": "SUCCESS",
+    "attempts": 0
+  },
+  {
+    "number": 102,
+    "headRefName": "feat-render",
+    "headRefOid": "2222222222222222222222222222222222222222",
+    "createdAt": "2026-12-07T09:30:00Z",
+    "upToDate": false,
+    "mergeable": "CLEAN",
+    "check": "SUCCESS",
+    "attempts": 0
+  },
+  {
+    "number": 103,
+    "headRefName": "feat-flaky",
+    "headRefOid": "3333333333333333333333333333333333333333",
+    "createdAt": "2026-12-07T10:00:00Z",
+    "upToDate": true,
+    "mergeable": "CLEAN",
+    "check": "FAILURE",
+    "attempts": 0
+  },
+  {
+    "number": 104,
+    "headRefName": "feat-conflict",
+    "headRefOid": "4444444444444444444444444444444444444444",
+    "createdAt": "2026-12-07T10:30:00Z",
+    "upToDate": true,
+    "mergeable": "CONFLICT",
+    "check": "NONE",
+    "attempts": 0
+  }
+]
