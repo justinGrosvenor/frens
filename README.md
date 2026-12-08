@@ -42,6 +42,7 @@ frens init "ship the import pipeline"            # opens a team tab (Channel + h
 frens add parser  --harness cc    --brief "..."  # spawn a teammate pane, briefed on its slice
 frens add writer  --harness codex --brief "..."
 frens add docs    --harness cc --model sonnet --account docs --host buildbox --brief "..."
+frens add fixer   --harness cc --worktree --brief "..."  # own git branch + checkout, for its own PR
 #   --harness cc|claude|codex|opencode|sh   --approvals auto (default) | manual
 frens say parser  "the schema moved to v3"       # message a teammate (or: all | lead)
 frens log                                        # the plain channel log
@@ -56,9 +57,29 @@ frens blocked "waiting on the schema decision"   # a fren raises its hand (roste
 frens working                                    # clear a blocked status back to working
 frens inbox                                      # PM: unread escalations / dones / blockers (default: lead)
 frens wait --for done,lead,blocked               # PM: block until an event needs you (--timeout SEC)
-frens end                                        # close the team tab (keeps the log)
+frens cleanup --force                            # remove the run's fren worktrees + branches
+frens end                                        # close the team tab (keeps the log + worktrees)
 frens runs                                       # list runs (current marked *); frens rm <id> deletes one
 ```
+
+### Worktree-per-fren
+
+`frens add <role> --worktree` gives a fren its own git branch and checkout, so
+several frens can work in parallel and each open its own PR without colliding in
+one tree. The worktree lands under the frens-owned tree at
+`~/.frens/worktrees/<run>-<role>` on branch `frens/<role>` (never your general
+`~/worktrees`), branched off the run repo's current HEAD. It's local to this
+host, so it can't be combined with `--host`.
+
+Teardown is guaranteed, never a silent orphan:
+
+- `frens end` keeps the worktrees and branches (for review/merge) but prints each
+  one and the command to remove it.
+- `frens cleanup [--force]` removes the run's worktrees; `--force` also discards
+  uncommitted changes and deletes the branches. Without `--force`, a dirty
+  worktree is kept and reported rather than destroyed.
+- `frens rm <run>` force-removes every worktree and branch before deleting the
+  run.
 
 `--approvals auto` (the default) launches each fren with no permission prompts,
 so the team runs unattended; `--approvals manual` keeps the harness's normal

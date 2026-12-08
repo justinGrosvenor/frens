@@ -319,8 +319,8 @@ func seedClaudeTrustAt(cwd, configDir string) {
 }
 
 func cmdAdd(args []string) {
-	pos, fl := parse(args)
-	mustFlags(fl, "harness", "approvals", "brief", "cwd", "split", "ratio", "run", "account", "model", "host")
+	pos, fl := parse(args, "worktree")
+	mustFlags(fl, "harness", "approvals", "brief", "cwd", "split", "ratio", "run", "account", "model", "host", "worktree")
 	for _, k := range []string{"account", "model", "host"} {
 		if v, ok := fl[k]; ok && v == "" {
 			die("--%s requires a value", k)
@@ -361,6 +361,25 @@ func cmdAdd(args []string) {
 	cwd := fl["cwd"]
 	if cwd == "" {
 		cwd = r.Cwd
+	}
+	// --worktree gives this fren its own branch + checkout (so N frens can open N
+	// PRs without colliding). It is local to this host, so it can't ride --host.
+	// The fren's cwd becomes the worktree; teardown is recorded for end/rm/cleanup.
+	if fl["worktree"] == "true" {
+		if fl["host"] != "" {
+			die("--worktree is local-only; it can't be combined with --host")
+		}
+		repoRoot, err := repoInfo(cwd)
+		if err != nil {
+			die("--worktree needs a git repo: %v", err)
+		}
+		wtPath, branch := worktreePlan(root(), r.Run, role)
+		if err := createWorktree(repoRoot, wtPath, branch); err != nil {
+			die("could not create worktree for %s: %v", role, err)
+		}
+		recordWorktree(r, role, wtPath, branch, repoRoot)
+		cwd = wtPath
+		fmt.Printf("worktree: %s (branch %s)\n", wtPath, branch)
 	}
 	// The working directory in the prompt follows --cwd on either host.
 	briefRun := r
