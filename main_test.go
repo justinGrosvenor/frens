@@ -777,6 +777,172 @@ func TestSubmitDelay(t *testing.T) {
 	}
 }
 
+func TestSubmitConfirmable(t *testing.T) {
+	for _, h := range []string{"claude", "cc", "codex", "opencode"} {
+		if !submitConfirmable(h) {
+			t.Errorf("submitConfirmable(%q) = false, want true", h)
+		}
+	}
+	for _, h := range []string{"sh", "", "bash", "unknown"} {
+		if submitConfirmable(h) {
+			t.Errorf("submitConfirmable(%q) = true, want false", h)
+		}
+	}
+}
+
+func TestCaptureTail(t *testing.T) {
+	// Blank lines are dropped and only the last captureTailLines survive, so the
+	// transcript above the composer can't drift the comparison.
+	var b strings.Builder
+	for i := 0; i < captureTailLines+20; i++ {
+		fmt.Fprintf(&b, "line %d\n\n", i) // interleave blanks
+	}
+	got := captureTail(b.String())
+	lines := strings.Split(got, "\n")
+	if len(lines) != captureTailLines {
+		t.Fatalf("captureTail returned %d lines, want %d", len(lines), captureTailLines)
+	}
+	for _, ln := range lines {
+		if strings.TrimSpace(ln) == "" {
+			t.Errorf("captureTail kept a blank line: %q", got)
+		}
+	}
+	if last := lines[len(lines)-1]; last != fmt.Sprintf("line %d", captureTailLines+20-1) {
+		t.Errorf("captureTail last line = %q, want the final non-blank line", last)
+	}
+	// Fewer lines than the window: everything non-blank is kept, in order.
+	if got := captureTail("a\n\nb\n"); got != "a\nb" {
+		t.Errorf("captureTail(short) = %q, want %q", got, "a\nb")
+	}
+}
+
+func TestComposerState(t *testing.T) {
+	const text = "[frens lead → you] run the schema check"
+	withText := "transcript\n╭──────╮\n│ > " + text + " │\n╰──────╯"
+	cleared := "transcript\n" + text + "\n╭──────╮\n│ >  │\n╰──────╯" // submitted copy in transcript, composer empty
+	// A long paste the TUI wrapped across composer rows: `text` is no longer a
+	// contiguous substring of the captured region.
+	wrapped := "transcript\n╭──────╮\n│ > [frens lead → you] run\n│   the schema check │\n╰──────╯"
+	for _, tc := range []struct {
+		name, pre, post, text string
+		want                  submitState
+	}{
+		// Composer unchanged and still visibly holding the paste: Enter did not take.
+		{"unchanged holds text", withText, withText, text, submitPending},
+		// Composer changed (submitted copy scrolled into the transcript): submitted,
+		// and NOT a false "pending" even though the text is still on screen — the
+		// trap pre/post diffing avoids.
+		{"changed is submitted", withText, cleared, text, submitObserved},
+		// Long wrapped paste that never changed: can't be located, so unobservable —
+		// deliver must surface this, never assume success (the no-signal gap).
+		{"wrapped unchanged is unobservable", wrapped, wrapped, text, submitUnobservable},
+		// Long wrapped paste that DID clear: the change alone proves it submitted.
+		{"wrapped then cleared is submitted", wrapped, cleared, text, submitObserved},
+		// No text to match at all, unchanged: unobservable.
+		{"empty text unchanged", withText, withText, "", submitUnobservable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := composerState(tc.pre, tc.post, tc.text); got != tc.want {
+				t.Errorf("composerState(%q) = %d, want %d", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDeliverConfirmsSubmission drives deliver() against a fake Rex whose capture
+// output flips from "composer holds the paste" to "composer cleared" after a set
+// number of captures, exercising fix 2: deliver presses Enter, confirms via
+// capture, retries while the composer hasn't changed, and — only when it never
+// clears — records a channel note so the handoff is never silently dropped. The
+// split mode models a long paste the TUI wrapped across rows, where the text can't
+// be located: a submit is still seen as a change, but a stuck one is reported as
+// "unconfirmed" rather than silently assumed delivered.
+func TestDeliverConfirmsSubmission(t *testing.T) {
+	prevDeliver, prevConfirm := deliverDelayDur, confirmDelayDur
+	deliverDelayDur, confirmDelayDur = 0, 0 // the fake Rex has no real TUI to wait for
+	t.Cleanup(func() { deliverDelayDur, confirmDelayDur = prevDeliver, prevConfirm })
+
+	const rex = `#!/bin/sh
+case "$1" in
+	send) printf '%s' "$4" > "$LAST_TEXT" ;;
+	send-key) printf 'enter\n' >> "$ENTERS" ;;
+	capture)
+		n=$(cat "$CAPN" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s' "$n" > "$CAPN"
+		if [ "$n" -gt "$CLEAR_AFTER" ]; then
+			printf 'transcript\n> \nbottom\n'
+		elif [ "$CAP_MODE" = split ]; then
+			printf 'transcript\n| [frens lead\n| handoff body wrapped |\nbottom\n'
+		else
+			printf 'transcript\n> %s\nbottom\n' "$(cat "$LAST_TEXT")"
+		fi ;;
+esac
+exit 0
+`
+	for _, tc := range []struct {
+		name       string
+		mode       string // "" = composer echoes the paste; "split" = wrapped, unlocatable
+		clearAfter string
+		wantEnters int
+		wantNote   string // substring expected on the channel; "" = no note at all
+	}{
+		// Clears on the 3rd capture (pre + one unchanged post), so the 2nd Enter lands.
+		{"retry then submit", "", "2", 2, ""},
+		// Never clears, text visible: exhausts attempts and warns it's still shown.
+		{"never submits", "", "999", maxSubmitAttempts, "may not have submitted"},
+		// Wrapped paste that submits on the first Enter: the change is observed, so
+		// it is NOT flagged even though the text was never locatable.
+		{"wrapped submit not flagged", "split", "1", 1, ""},
+		// Wrapped paste that never changes: can't be observed, so surfaced as
+		// unconfirmed rather than silently assumed delivered (the no-signal gap).
+		{"wrapped never submits", "split", "999", maxSubmitAttempts, "no submit observed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			// Prepend dir so the fake rex wins, but keep the system PATH so the
+			// script's `cat` and friends still resolve.
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			t.Setenv("LAST_TEXT", filepath.Join(dir, "last"))
+			t.Setenv("ENTERS", filepath.Join(dir, "enters"))
+			t.Setenv("CAPN", filepath.Join(dir, "capn"))
+			t.Setenv("CLEAR_AFTER", tc.clearAfter)
+			t.Setenv("CAP_MODE", tc.mode)
+			if err := os.WriteFile(filepath.Join(dir, "rex"), []byte(rex), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			r := Run{Run: "confirm"}
+			if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			deliver(r, "pane", "codex", "lead", "run the schema check")
+
+			enters := 0
+			if b, err := os.ReadFile(filepath.Join(dir, "enters")); err == nil {
+				enters = strings.Count(string(b), "enter\n")
+			}
+			if enters != tc.wantEnters {
+				t.Errorf("deliver pressed Enter %d times, want %d", enters, tc.wantEnters)
+			}
+			log, _ := os.ReadFile(channelPath(r))
+			if strings.Contains(string(log), "delivery to pane failed") {
+				t.Errorf("unexpected hard failure logged: %s", log)
+			}
+			if tc.wantNote == "" {
+				for _, unwanted := range []string{"may not have submitted", "no submit observed", "unconfirmed"} {
+					if strings.Contains(string(log), unwanted) {
+						t.Errorf("expected a clean delivery, but channel has %q: %s", unwanted, log)
+					}
+				}
+				return
+			}
+			if !strings.Contains(string(log), tc.wantNote) {
+				t.Errorf("channel missing note %q: %s", tc.wantNote, log)
+			}
+		})
+	}
+}
+
 func TestWaitMatch(t *testing.T) {
 	cases := []struct {
 		kinds []string
