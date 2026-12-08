@@ -1078,10 +1078,41 @@ func TestWaitMatch(t *testing.T) {
 		{[]string{"gated"}, "probe is working", false},
 		{[]string{"gated"}, "qa noted the gate design", false},
 		{[]string{"blocked", "gated"}, "probe is gated:schema-check", true},
+		// The roster line and ping also match behind channel.log's timestamp stamp,
+		// which is what cmdWait actually feeds in.
+		{[]string{"gated"}, "[12:34:56] probe is gated:schema-check", true},
+		{[]string{"gated"}, `[12:34:56] probe → lead: is blocked at gate "schema-check" (schema) — awaiting PM sign-off`, true},
+		// #10 regressions: loose "at gate " / "gated:" substrings must NOT false-wake
+		// a gated-waiter on ordinary prose or an unrelated word.
+		{[]string{"gated"}, "probe → lead: look at gate 5 before lunch", false},
+		{[]string{"gated"}, "[12:34:56] qa investigated: the flaky gate", false},
+		// A say whose BODY contains "is gated:x" is not the standalone roster status
+		// record, so the anchored matcher leaves it alone.
+		{[]string{"gated"}, "[12:34:56] probe → lead: the door is gated:locked", false},
+		{[]string{"gated"}, "probe is gated:schema-check (now proceeding)", false},
 	}
 	for _, tc := range cases {
 		if got := waitMatch(tc.kinds, tc.line); got != tc.want {
 			t.Errorf("waitMatch(%v, %q) = %v, want %v", tc.kinds, tc.line, got, tc.want)
 		}
+	}
+}
+
+// TestWaitMatchGatedPinsPingShape ties --for gated to the exact line the hub
+// produces for a gate, so a reword of gatePingLine or the roster-status record
+// can't silently stop `frens wait --for gated` from firing on a real gate (the
+// cross-file contract, same bar as TestGatePingLineMatchesExistingWaiters).
+func TestWaitMatchGatedPinsPingShape(t *testing.T) {
+	for _, kind := range []string{"schema", "rebuild", "plain"} {
+		g := GateRecord{Role: "gates", Name: "schema-check", Kind: kind}
+		ping := "[12:34:56] gates → lead: " + gatePingLine(g) // the drain's say-to-lead record
+		if !waitMatch([]string{"gated"}, ping) {
+			t.Errorf("kind %q: real gate ping not caught by --for gated: %q", kind, ping)
+		}
+	}
+	// The roster status record the drain's status case writes for "gated:<name>".
+	roster := "[12:34:56] gates is gated:schema-check"
+	if !waitMatch([]string{"gated"}, roster) {
+		t.Errorf("real gated roster line not caught by --for gated: %q", roster)
 	}
 }

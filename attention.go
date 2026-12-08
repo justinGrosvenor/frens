@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -132,6 +133,16 @@ func cmdWait(args []string) {
 	}
 }
 
+// gatedRosterLine matches the roster status line the drain writes when a fren
+// hits a gate: "<role> is gated:<name>" — with role and name both tokens
+// ([A-Za-z0-9_-], enforced by mustToken), optionally behind channel.log's
+// "[HH:MM:SS] " stamp. It is anchored to the END of the line, so it matches only
+// the standalone status record the status case emits (fmt.Sprintf("%s is %s"),
+// state "gated:<name>"), never a say whose body happens to contain "is gated:x"
+// (a say line is "<from> → <to>: ..." — the token before " is gated:" is then
+// not at ^ or just past "] ", and the line does not end at the name).
+var gatedRosterLine = regexp.MustCompile(`(?:^|\] )[A-Za-z0-9_-]+ is gated:[A-Za-z0-9_-]+$`)
+
 // waitMatch reports whether a channel line is one of the kinds cmdWait is watching
 // for. Pure (substring match on the hub's stable line shapes), so it's testable
 // without a file: a done is "[done:…]", a message to the PM is "… → lead: …", a
@@ -154,10 +165,16 @@ func waitMatch(kinds []string, line string) bool {
 				return true
 			}
 		case "gated":
-			// A gate surfaces two ways: the roster line "<role> is gated:<name>"
-			// and the ping "...is blocked at gate <name>...". Match either, so
-			// `--for gated` is a first-class synonym (the ping also matches "blocked").
-			if strings.Contains(line, "gated:") || strings.Contains(line, "at gate ") {
+			// A gate surfaces two ways, and both are matched on the hub's exact
+			// emitted shapes rather than loose substrings — a bare "gated:" also
+			// hides in "investigated:", and "at gate " in ordinary prose like
+			// "look at gate 5", which used to false-wake a gated-waiter (#10):
+			//   - the roster status line "<role> is gated:<name>", which the drain's
+			//     status case writes as the whole record (see gatedRosterLine); and
+			//   - the gate ping say "...is blocked at gate "<name>"...", whose %q
+			//     quote around the name (gatePingLine) prose never carries.
+			// The ping also matches "blocked", so --for gated stays a superset synonym.
+			if gatedRosterLine.MatchString(line) || strings.Contains(line, `is blocked at gate "`) {
 				return true
 			}
 		}
