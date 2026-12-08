@@ -69,6 +69,20 @@ the handoffs, and GitHub enforces the repository's merge rules.
    results for the current revision before merging. Once it lands, the writer
    runs `frens done "Parser change merged in #42."`
 
+### Queue reviewed pull requests
+
+One PR renames a function while another adds a caller using the old name.
+Both can pass CI on their own. This repository includes a portable GitHub
+Actions workflow for that case. The PM labels reviewed PRs for the queue. It
+processes one PR at a time, brings its branch up to date with earlier merges,
+and requires a green check on that revision before merging. A failed check
+takes the PR out of the queue so the next one can proceed.
+
+To adopt the workflow, choose the base branch and required check, supply a
+token that can trigger CI, and make the queue the sole writer to the base
+branch or configure GitHub to require up-to-date PRs before merging. The workflow runs
+independently of GitHub's native merge queue. [Queue setup and porting guide](docs/merge-queue.md)
+
 ## Reference
 
 ### Work with the team
@@ -84,9 +98,10 @@ the handoffs, and GitHub enforces the repository's merge rules.
 | Any role | `frens note date-format ISO` | Save a decision for teammates added later. Read it with `frens recall date-format`. |
 | Any role | `frens put sample.json` | Print a handle to share with a teammate, who can pass it to `frens get` to read the original bytes. |
 
-By default, `wait` watches for new events and skips the caller's own records.
-Use `frens wait --for lead --recent 10` to look back ten seconds for a reply
-before waiting for a new one.
+In a loop, use plain `wait` for events that arrive after each call starts.
+It skips the caller's own records. If a reply may already have arrived,
+`frens wait --for lead --recent 10` first looks back ten seconds. Each call
+searches its window independently. For unread reports, use `frens inbox`.
 
 ### Choose a harness and working directory
 
