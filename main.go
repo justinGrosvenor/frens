@@ -342,6 +342,15 @@ func saveNotes(r Run, m map[string]Note) {
 	}
 }
 
+// channelAppend writes one record to channel.log. channel.log is strictly
+// line-oriented — `frens log`, `frens inbox`, and `frens wait`/waitMatch all read
+// it one physical line per record — so a body with embedded newlines (a multiline
+// `say`, a done summary, a note value) is collapsed through oneline first. Without
+// this a multiline say splattered across several physical lines, orphaning the
+// continuation lines (no stamp, no role) and letting one of them false-match a
+// waiter; the hub frames the body base64 over the wire, so it arrives here whole
+// and this is the only place it would otherwise break. oneline keeps every line
+// (joined by " ⏎ "), matching how deliver already hands a body to a pane.
 func channelAppend(r Run, line string) {
 	f, err := os.OpenFile(channelPath(r), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -349,9 +358,14 @@ func channelAppend(r Run, line string) {
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "[%s] %s\n", time.Now().Format("15:04:05"), line)
+	fmt.Fprintf(f, "[%s] %s\n", time.Now().Format("15:04:05"), oneline(line))
 }
 
+// inboxAppend writes one record to a role's inbox log. Like channel.log the inbox
+// is line-oriented — cmdInbox splits on "\n" and advances a per-reader cursor by
+// the line count — so a multiline body must stay one physical line, or one message
+// would read as several unread entries and skew the cursor. The role/from are
+// tokens (no newlines); only msg is free text, so oneline collapses it.
 func inboxAppend(r Run, role, from, msg string) {
 	p := filepath.Join(runDir(r.Run), "inbox", role+".log")
 	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
@@ -359,7 +373,7 @@ func inboxAppend(r Run, role, from, msg string) {
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "[%s] %s: %s\n", time.Now().Format("15:04:05"), from, msg)
+	fmt.Fprintf(f, "[%s] %s: %s\n", time.Now().Format("15:04:05"), from, oneline(msg))
 }
 
 // ---- say / done ------------------------------------------------------------

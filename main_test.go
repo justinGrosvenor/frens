@@ -1156,3 +1156,75 @@ func TestWaitMatchGatedPinsPingShape(t *testing.T) {
 		t.Errorf("real gated roster line not caught by --for gated: %q", roster)
 	}
 }
+
+// A multiline body — a `say` with embedded newlines, a done summary, a note
+// value — must land as ONE physical line in channel.log and the inbox. Those
+// logs are strictly line-oriented (frens log / inbox / wait read one record per
+// physical line), so before this a multiline body splattered across several
+// lines and orphaned its continuations (no stamp, no role), one of which could
+// even false-match a waiter. The body is kept intact, collapsed to a single
+// " ⏎ "-joined line exactly as deliver already hands it to a pane.
+func TestMultilineBodyStaysOneLinePerRecord(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+
+	assertOneRecordPerLine := func(path string, wantRecords int) []string {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := len(data); n == 0 || data[n-1] != '\n' {
+			t.Fatalf("%s: record not newline-terminated:\n%q", path, data)
+		}
+		lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+		if len(lines) != wantRecords {
+			t.Fatalf("%s: %d physical lines, want %d records:\n%s", path, len(lines), wantRecords, data)
+		}
+		for i, ln := range lines {
+			if !strings.HasPrefix(ln, "[") {
+				t.Errorf("%s line %d is an orphan continuation (no stamp): %q", path, i, ln)
+			}
+			if strings.ContainsRune(ln, '\r') {
+				t.Errorf("%s line %d still carries a CR: %q", path, i, ln)
+			}
+		}
+		return lines
+	}
+
+	// Direct boundary contract: each append is exactly one physical line, with the
+	// embedded newlines/CR collapsed but nothing lost.
+	r := Run{Run: "ml"}
+	if err := os.MkdirAll(filepath.Join(runDir(r.Run), "inbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	channelAppend(r, "coms → lead: first\nsecond\nthird")
+	channelAppend(r, "carriage\r\nreturn")
+	inboxAppend(r, "lead", "coms", "alpha\nbeta")
+
+	chLines := assertOneRecordPerLine(channelPath(r), 2)
+	if !strings.Contains(chLines[0], "first ⏎ second ⏎ third") {
+		t.Errorf("channel body not kept intact: %q", chLines[0])
+	}
+	ibLines := assertOneRecordPerLine(filepath.Join(runDir(r.Run), "inbox", "lead.log"), 1)
+	if !strings.Contains(ibLines[0], "coms: alpha ⏎ beta") {
+		t.Errorf("inbox body not kept intact: %q", ibLines[0])
+	}
+
+	// End-to-end through the hub: a multiline `say` frame (framed base64 on the
+	// wire, so it arrives whole) records one channel line and one lead-inbox line,
+	// both intact.
+	r2 := Run{Run: "ml2"}
+	if err := os.MkdirAll(filepath.Join(runDir(r2.Run), "inbox"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	drainLine(r2, nil, map[string][]pendingMsg{}, map[string]*chunkReasm{}, "say coms lead "+b64("one\ntwo\nthree"))
+	sayLines := assertOneRecordPerLine(channelPath(r2), 1)
+	if !strings.Contains(sayLines[0], "coms → lead: one ⏎ two ⏎ three") {
+		t.Errorf("multiline say channel record = %q", sayLines[0])
+	}
+	leadInbox := assertOneRecordPerLine(filepath.Join(runDir(r2.Run), "inbox", "lead.log"), 1)
+	if !strings.Contains(leadInbox[0], "one ⏎ two ⏎ three") {
+		t.Errorf("multiline say inbox record = %q", leadInbox[0])
+	}
+}
