@@ -1090,6 +1090,11 @@ func TestWaitMatch(t *testing.T) {
 		// record, so the anchored matcher leaves it alone.
 		{[]string{"gated"}, "[12:34:56] probe → lead: the door is gated:locked", false},
 		{[]string{"gated"}, "probe is gated:schema-check (now proceeding)", false},
+		// A record carrying a SECOND "] " (a done summary ending "x is gated:y")
+		// is still not a gated status: the prefix is anchored to the stamp, not any
+		// "] ". It stays a `done`, not a `gated` (no early gated-wakeup).
+		{[]string{"gated"}, "[12:34:56] [done:parser] flag is gated:prod", false},
+		{[]string{"done"}, "[12:34:56] [done:parser] flag is gated:prod", true},
 	}
 	for _, tc := range cases {
 		// me="" — these cases exercise the kind logic, not self-exclusion, and the

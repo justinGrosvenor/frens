@@ -138,14 +138,15 @@ func cmdWait(args []string) {
 }
 
 // gatedRosterLine matches the roster status line the drain writes when a fren
-// hits a gate: "<role> is gated:<name>" — with role and name both tokens
-// ([A-Za-z0-9_-], enforced by mustToken), optionally behind channel.log's
-// "[HH:MM:SS] " stamp. It is anchored to the END of the line, so it matches only
+// hits a gate: "<role> is gated:<name>" — role and name both tokens
+// ([A-Za-z0-9_-], enforced by mustToken), optionally behind channel.log's exact
+// "[HH:MM:SS] " stamp. It is anchored at BOTH ends of the line: the role must be
+// the first field (after the stamp) and the name the last, so it matches only
 // the standalone status record the status case emits (fmt.Sprintf("%s is %s"),
-// state "gated:<name>"), never a say whose body happens to contain "is gated:x"
-// (a say line is "<from> → <to>: ..." — the token before " is gated:" is then
-// not at ^ or just past "] ", and the line does not end at the name).
-var gatedRosterLine = regexp.MustCompile(`(?:^|\] )[A-Za-z0-9_-]+ is gated:[A-Za-z0-9_-]+$`)
+// state "gated:<name>"). Anchoring the prefix to the stamp specifically (not any
+// "] ") means a record that carries a second "] " — a done summary like
+// "[done:x] foo is gated:y" — is not mistaken for a gated status either.
+var gatedRosterLine = regexp.MustCompile(`^(?:\[\d\d:\d\d:\d\d\] )?[A-Za-z0-9_-]+ is gated:[A-Za-z0-9_-]+$`)
 
 // stripStamp drops channel.log's leading "[HH:MM:SS] " record stamp, so a matcher
 // can look at the record body from its first field. It keys on the time shape
