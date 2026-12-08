@@ -5,11 +5,10 @@ time. If two changes pass CI separately, the second still has to pass against
 a base that includes the first. The processor uses Git and the GitHub CLI and
 runs independently of GitHub's native merge queue.
 
-Use a dedicated label (default `queue:ready`) for same-repository PRs targeting
-the configured base. The processor lists open PRs by label and fetches their
-head branches from `origin`. It checks the configured base for ancestry, while
-GitHub merges into the PR's actual target branch. In frens the base is `main`
-and the named check is `ci`.
+Label a same-repository PR with `queue:ready` to opt in. The processor lists
+open PRs for the configured base and label, fetches their head branches from
+`origin`, and checks the target again while processing each PR. In frens
+the base is `main` and the named check is `ci`.
 
 In execute mode the processor takes the oldest PR in its ready list, updates
 the branch if needed, and waits for the named check on the current revision.
@@ -124,8 +123,8 @@ a green check against a stale base is never acted on.
 ### The shell (gh and git)
 
 - List ready PRs oldest-first:
-  `gh pr list --label <label> --state open --json number,createdAt,headRefName,headRefOid --jq 'sort_by(.createdAt)'`
-- Read the head, merge state and check rollup with `gh pr view`. Use
+  `gh pr list --base <base> --label <label> --state open --json number,createdAt,headRefName,headRefOid --jq 'sort_by(.createdAt)'`
+- Read the head, target branch, merge state and check rollup with `gh pr view`. Use
   `git merge-base` to determine whether the head contains the fetched base tip.
 - For a branch behind the base, `gh pr update-branch <n>` merges its target
   branch into the PR branch. Poll the named check on the updated head. Set
@@ -140,6 +139,11 @@ a green check against a stale base is never acted on.
   `gh pr comment <n> --body "<reason>"`.
 
 ## When a PR stays in the queue
+
+If a fresh read finds that a PR now targets another branch, the processor
+defers it and leaves its label in place. GitHub accepts an expected head
+commit on merge but has no expected target branch argument. Keep the target
+stable between the final read and the merge request.
 
 On a failed check with no retries left, a conflict, a blocked merge state,
 or a check timeout, the processor removes the label and comments on the PR.
@@ -215,8 +219,10 @@ execution.
    is a direct, mechanical translation with the same ordering and the same invariant, and the
    same exhaustive cross-product test.
 2. Reuse the shell commands above verbatim from a bun script; they are plain `gh` and `git`.
-3. Pass `--base dev` and `--check <aggregate gate>` as inputs. Add the aggregate status job
-   (prerequisite 3) and require exactly it in branch protection.
+3. Pass `--base dev` and `--check <aggregate gate>` as inputs. Filter open PRs
+   by label and target `dev`, and recheck the target on each fresh read. An
+   older port with only a label filter needs a dedicated label used exclusively
+   on PRs targeting `dev`. Configure the aggregate CI check per prerequisite 3.
 4. Set prerequisites 1 and 2 on `dev`. In the workflow, update the push branch,
    the job's `github.ref` guard, and `BASE` to match. Update `CHECK` and set
    the environment's single Branch rule to `dev`. If the default branch is
