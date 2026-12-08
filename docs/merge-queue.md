@@ -5,8 +5,8 @@ small `gh`-driven processor. It is INDEPENDENT of GitHub's native merge queue: i
 uses the `merge_group` event and needs no native-queue configuration, so it works on any
 plan and any repo, including personal-account repos and private repos not on Enterprise
 Cloud. It is developed in frens (a Go repo), where the decision core is exhaustively
-unit-tested and the dry-run is exercised on a committed fixture; a live queued land in frens
-is a later step. It is designed to be ported to AverCare (a TS/bun monorepo) by
+unit-tested and the offline `--state-file` plan is exercised on a committed fixture; a live
+queued land in frens is a later step. It is designed to be ported to AverCare (a TS/bun monorepo) by
 copy-translating one small pure function and reusing the same `gh` and `git` commands.
 
 The base branch and the required check name are inputs, never hardcoded, so the same
@@ -48,10 +48,35 @@ when the queue workflow is added, not before.
      token: it is scoped, auditable, higher rate limit, and not tied to one person.
      The stock `GITHUB_TOKEN` does NOT trigger further workflow runs, so with it the
      combined-state check may never start and the post-merge drain may not re-trigger.
-   - The workflow checks out and runs ONLY the trusted base ref's processor code and NEVER
-     checks out or executes PR head content while that write token is in scope. PR code is
-     exercised solely by the ordinary CI workflow, which does not hold the queue token. This
-     prevents a malicious PR from running with merge and label privileges.
+   - The security boundary has TWO layers, and both are required.
+     - Workflow-definition provenance: the queue job must run ONLY from a workflow definition
+       on the trusted base branch. A plain `pull_request` trigger runs the PR's OWN copy of the
+       workflow YAML, and a same-repo PR run (every in-repo branch, not just forks) has the
+       repository secrets in scope, so a PR could rewrite the workflow to drop its own guards
+       and exfiltrate the write token. Pinning the processor checkout to the base does NOT close
+       this: it protects the script, not the YAML that runs it. Trigger the queue only from
+       `push` to the base, `schedule`, and `workflow_dispatch`, whose YAML is always
+       base-sourced; do not use a plain `pull_request` trigger. (`pull_request_target` runs base
+       YAML but is an easy footgun; avoid it unless you are certain no step ever fetches or runs
+       PR content.)
+     - Processor-code provenance: pin the workflow checkout to the base ref so the processor
+       code also comes from the base, never from PR head content. PR code is exercised solely by
+       the ordinary CI workflow, which does not hold the queue token.
+   - REQUIRE the write token as an ENVIRONMENT secret on a protected environment whose deployment
+     branches are limited to the base branch (for example `environment: merge-queue` restricted to
+     `main`), referenced by the processor job. Do NOT use a plain repository secret: a repository
+     secret is readable by every same-repo workflow run, so a PR could add a second workflow that
+     reads it. A base-restricted environment secret is not, because GitHub evaluates the
+     environment's branch rule against the EXECUTION ref, which for a `pull_request` is
+     `refs/pull/N/merge` (never the base), so the environment and its secret are denied to any PR
+     run. (This execution-ref evaluation shipped on 2025-12-08, announced 2025-11-07:
+     https://github.blog/changelog/2025-11-07-actions-pull_request_target-and-environment-branch-protections-changes/
+     On GitHub Enterprise Server, verify the deployed behavior rather than infer it from the
+     announcement.) Base-restricted environments and environment secrets are available on all
+     plans for public repos and on Pro, Team, and Enterprise for private repos. If a target
+     cannot use environments, do not claim token isolation: instead limit same-repo push access to
+     trusted collaborators and add a CODEOWNERS rule on `.github/workflows` so workflow changes
+     require review, and document that as a trust prerequisite.
 
 3. Check alignment, where branch protection is used (point `--check` at ONE aggregate gate):
    - Where branch protection requires checks, `--check` MUST name one required status that is
@@ -152,6 +177,14 @@ Three outcomes stay distinct:
 A behind base or a moved head is transient and not the PR's fault, so those never route through
 Skip.
 
+Recommended port shape: decide RE-CONVERGE vs SKIP from state, not from the merge error's text.
+On any merge refusal, re-read fresh state and re-run the decision. If it has moved off Merge
+(base moved -> UpdateBranch, head moved -> WaitCheck, now Blocked or Conflict -> Skip), that is
+the re-converge, decided structurally. If the decision still says Merge yet the merge was
+refused, that is the genuinely unexpected case: bounded-retry a few times, then surface. Matching
+`gh` stderr strings is at most a log hint, never the authority, because that wording varies
+across `gh` versions, shells, and locales.
+
 ## Why the base stays good (given the prerequisites)
 
 The processor always updates and tests a PR on the current base before merging, and gates the
@@ -170,23 +203,53 @@ concludes is handled by the WaitCheck timeout (a Skip), kept distinct from a con
 it only for genuinely noisy CI. A de-labeled PR re-enters the queue when a human re-adds the
 label.
 
-## Dry run
+## Plan vs execute (no accidental merges)
 
-`--dry-run` prints, per ready PR, the decided action and the exact command it would run,
-mutating nothing. State comes from live read-only reads, or from a `--state-file` JSON fixture
-for a deterministic, network-free proof (and for the port's own tests). Run it before enabling
-the queue to confirm the decisions and the wiring.
+The CLI mutates nothing unless you pass `--execute`. Three modes:
+
+- Offline plan: `--state-file <f>` reads a JSON fixture (no network) and prints, per ready PR,
+  the decided action and the exact command it would run. Deterministic; used by the port's own
+  tests and as a network-free proof.
+- Live plan (default): with no `--state-file` and no `--execute`, it reads live state through
+  `gh` and `git` and prints the same plan, still mutating nothing.
+- Execute: `--execute` performs the actions. This is the only mode that writes.
+
+`--state-file` and `--execute` are mutually exclusive (the fixture is an offline plan source).
+Run a plan before enabling the queue to confirm the decisions and the wiring.
 
 ## The workflow
 
-A single workflow (for example `.github/workflows/merge-queue.yml`) with:
+`.github/workflows/merge-queue.yml` runs the processor on:
 
+- `push` to the base branch, a `schedule` cron (every ~15 minutes, a safety net), and
+  `workflow_dispatch`. It deliberately has NO `pull_request` or `pull_request_target` trigger
+  (prerequisite 2, workflow-definition provenance): those would run a PR's own copy of the
+  workflow YAML with secrets in scope. push, schedule, and dispatch all run the base branch's
+  trusted definition. The `queue:ready` label is still the opt-in signal; the processor reads
+  labeled PRs via `gh pr list`, so a newly labeled PR is picked up on the next push to the base
+  or within the cron interval (about 15 minutes), not instantly. That latency is the deliberate
+  cost of closing the provenance hole.
 - `concurrency: { group: merge-queue, cancel-in-progress: false }` so at most one processor
   runs for the whole repo, and a running land is never interrupted.
-- Triggers: `pull_request: types: [labeled]`, `push` to the base branch, a `schedule` cron
-  (every ~15 minutes, a safety net), and `workflow_dispatch`.
-- A checkout of the trusted base ref only (never the PR head), running the processor with the
-  queue token in scope (prerequisite 2).
+
+Two provenance boundaries, matching prerequisite 2:
+
+- CHECKOUT REF PINNED TO BASE. `actions/checkout` passes `ref: <base>`, so the processor code
+  comes from the trusted base, not from any PR. Combined with the base-only trigger set above,
+  neither PR-controlled code nor a PR-controlled workflow definition runs while the queue token
+  is in scope. PR code is exercised solely by the ordinary CI workflow, which does not carry the
+  queue token.
+- TOKEN SCOPE. The token is a base-restricted environment secret (`environment: merge-queue`
+  with deployment branches limited to the base), so it is unreadable from any run not on the
+  base and from any workflow that does not name the environment; the default `GITHUB_TOKEN`
+  stays `contents: read`. Configure the environment with the branch restriction only, not
+  required reviewers (which would block the automated runs).
+
+Safe on merge: landing the workflow does not start merging. It runs in PLAN mode (reads, prints,
+no mutation) unless BOTH the queue token is set AND the `MERGE_QUEUE_EXECUTE` repository variable
+is `true` (or a manual dispatch sets the `execute` input). With no token the job is inert and
+just prints a notice. Enable execution only after observing the plan. The `--timeout` is set well
+above the longest CI run so a slow but healthy check is not skipped.
 
 Because the processor is idempotent and reads live state on every pass, it does not matter if
 triggers are coalesced or a pending run is superseded; at least one run fires after the last
@@ -200,8 +263,11 @@ state change and re-converges from whatever the live state is.
 2. Reuse the shell commands above verbatim from a bun script; they are plain `gh` and `git`.
 3. Pass `--base dev` and `--check <aggregate gate>` as inputs. Add the aggregate status job
    (prerequisite 3) and require exactly it in branch protection.
-4. Set prerequisites 1 and 2 on `dev` (strict up-to-date, and a GitHub App installation token
-   with the trusted-base checkout boundary).
+4. Set prerequisites 1 and 2 on `dev`: strict up-to-date (or an exclusive base writer), a GitHub
+   App installation token stored as a base-restricted environment secret, base-only triggers
+   (push to `dev` + schedule + workflow_dispatch, no plain `pull_request`), and the base-pinned
+   checkout. Both provenance layers apply unchanged; same-repo PRs on AverCare's private repo
+   carry secrets just as frens's do, so do not weaken the trigger set.
 
 ## Scale and limits
 
