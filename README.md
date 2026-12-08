@@ -1,6 +1,6 @@
 # frens
 
-**Agent teams for [Rex](https://rex.computer).** Turn one agent session into a PM
+**Agent teams for [Rex](https://www.superlogical.com/rex).** Turn one agent session into a PM
 that spawns a team of live, visible agent panes — each a real Claude Code or
 Codex session you can click into and talk to — coordinating over a shared
 channel toward one goal.
@@ -28,7 +28,7 @@ Install with `mv`, never `cp` over an existing `~/.local/bin/frens`: a running
 the Mach-O signature cache on macOS, so every new `frens` dies with "Killed: 9".
 `install.sh` does the atomic swap and ad-hoc re-sign for you.
 
-Requires the [`rex`](https://rex.computer) CLI on PATH. No other dependencies —
+Requires the [`rex`](https://www.superlogical.com/rex) CLI on PATH. No other dependencies —
 pure Go stdlib.
 
 ## Use
