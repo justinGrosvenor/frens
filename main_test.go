@@ -817,6 +817,24 @@ func TestCaptureTail(t *testing.T) {
 	}
 }
 
+func TestComposerBox(t *testing.T) {
+	box := "╭────╮\n│ > hi │\n╰────╯"
+	// A footer below the box is excluded; only the box is returned.
+	if got := composerBox("transcript\n" + box + "\nfooter 7"); got != box {
+		t.Errorf("composerBox dropped/kept the wrong region:\n%q", got)
+	}
+	// With several boxes, the bottom-most (the composer) is chosen, not a boxed
+	// transcript message above it.
+	two := "╭─╮\n│ old │\n╰─╯\nspacer\n" + box + "\nfooter 1"
+	if got := composerBox(two); got != box {
+		t.Errorf("composerBox chose the wrong box:\n%q", got)
+	}
+	// No border at all → "", so composerState falls back to the tail compare.
+	if got := composerBox("just\nplain\nlines"); got != "" {
+		t.Errorf("composerBox found a box where there is none: %q", got)
+	}
+}
+
 func TestComposerState(t *testing.T) {
 	const text = "[frens lead → you] run the schema check"
 	withText := "transcript\n╭──────╮\n│ > " + text + " │\n╰──────╯"
@@ -824,6 +842,10 @@ func TestComposerState(t *testing.T) {
 	// A long paste the TUI wrapped across composer rows: `text` is no longer a
 	// contiguous substring of the captured region.
 	wrapped := "transcript\n╭──────╮\n│ > [frens lead → you] run\n│   the schema check │\n╰──────╯"
+	// Same box and pasted text, only a status footer BELOW the box changed on
+	// Enter — qa's reproduced footer-churn leak. Must NOT read as a submit.
+	footer0 := "transcript\n╭──────╮\n│ > " + text + " │\n╰──────╯\nfooter 0"
+	footer1 := "transcript\n╭──────╮\n│ > " + text + " │\n╰──────╯\nfooter 1"
 	for _, tc := range []struct {
 		name, pre, post, text string
 		want                  submitState
@@ -839,6 +861,9 @@ func TestComposerState(t *testing.T) {
 		{"wrapped unchanged is unobservable", wrapped, wrapped, text, submitUnobservable},
 		// Long wrapped paste that DID clear: the change alone proves it submitted.
 		{"wrapped then cleared is submitted", wrapped, cleared, text, submitObserved},
+		// Only the footer changed, box + paste identical: still pending, NOT a
+		// submit (the box-region compare excludes the footer). qa's leak.
+		{"footer churn is not a submit", footer0, footer1, text, submitPending},
 		// No text to match at all, unchanged: unobservable.
 		{"empty text unchanged", withText, withText, "", submitUnobservable},
 	} {
