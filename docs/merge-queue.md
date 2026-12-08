@@ -48,10 +48,27 @@ when the queue workflow is added, not before.
      token: it is scoped, auditable, higher rate limit, and not tied to one person.
      The stock `GITHUB_TOKEN` does NOT trigger further workflow runs, so with it the
      combined-state check may never start and the post-merge drain may not re-trigger.
-   - The workflow checks out and runs ONLY the trusted base ref's processor code and NEVER
-     checks out or executes PR head content while that write token is in scope. PR code is
-     exercised solely by the ordinary CI workflow, which does not hold the queue token. This
-     prevents a malicious PR from running with merge and label privileges.
+   - The security boundary has TWO layers, and both are required.
+     - Workflow-definition provenance: the queue job must run ONLY from a workflow definition
+       on the trusted base branch. A plain `pull_request` trigger runs the PR's OWN copy of the
+       workflow YAML, and a same-repo PR run (every in-repo branch, not just forks) has the
+       repository secrets in scope, so a PR could rewrite the workflow to drop its own guards
+       and exfiltrate the write token. Pinning the processor checkout to the base does NOT close
+       this: it protects the script, not the YAML that runs it. Trigger the queue only from
+       `push` to the base, `schedule`, and `workflow_dispatch`, whose YAML is always
+       base-sourced; do not use a plain `pull_request` trigger. (`pull_request_target` runs base
+       YAML but is an easy footgun; avoid it unless you are certain no step ever fetches or runs
+       PR content.)
+     - Processor-code provenance: pin the workflow checkout to the base ref so the processor
+       code also comes from the base, never from PR head content. PR code is exercised solely by
+       the ordinary CI workflow, which does not hold the queue token.
+   - Store the token where only base runs can read it: a base-restricted ENVIRONMENT secret (an
+     environment whose deployment branches are limited to the base branch), referenced by a job
+     that names that environment. A repository-level secret is readable by every same-repo
+     workflow, including a PR-added one, so use it only where every same-repo workflow author is
+     already trusted with the credential. Base-restricted environments and environment secrets
+     are available on all plans for public repos and on Pro, Team, and Enterprise for private
+     repos.
 
 3. Check alignment, where branch protection is used (point `--check` at ONE aggregate gate):
    - Where branch protection requires checks, `--check` MUST name one required status that is
@@ -196,29 +213,35 @@ Run a plan before enabling the queue to confirm the decisions and the wiring.
 
 `.github/workflows/merge-queue.yml` runs the processor on:
 
-- `pull_request: types: [labeled]`, `push` to the base branch, a `schedule` cron (every
-  ~15 minutes, a safety net), and `workflow_dispatch`. It does NOT use `pull_request_target`.
+- `push` to the base branch, a `schedule` cron (every ~15 minutes, a safety net), and
+  `workflow_dispatch`. It deliberately has NO `pull_request` or `pull_request_target` trigger
+  (prerequisite 2, workflow-definition provenance): those would run a PR's own copy of the
+  workflow YAML with secrets in scope. push, schedule, and dispatch all run the base branch's
+  trusted definition. The `queue:ready` label is still the opt-in signal; the processor reads
+  labeled PRs via `gh pr list`, so a newly labeled PR is picked up on the next push to the base
+  or within the cron interval (about 15 minutes), not instantly. That latency is the deliberate
+  cost of closing the provenance hole.
 - `concurrency: { group: merge-queue, cancel-in-progress: false }` so at most one processor
   runs for the whole repo, and a running land is never interrupted.
 
-Two boundaries matter:
+Two provenance boundaries, matching prerequisite 2:
 
-- CHECKOUT REF PINNED TO BASE (the security boundary of prerequisite 2). `actions/checkout`
-  passes `ref: <base>` on every trigger. This is not optional: on the `pull_request: [labeled]`
-  trigger the DEFAULT checkout ref is the PR MERGE ref, i.e. PR-controlled code, and running
-  that while the queue token is in scope would hand a malicious PR merge and label privileges.
-  Pinning to the base keeps only base-committed processor code running with the token. PR code
-  is exercised solely by the ordinary CI workflow, which does not carry the queue token. On a
-  public repo a fork PR's labeled event gets no secret anyway, so fork PRs are inert by
-  construction.
-- TOKEN SCOPE. The queue token is referenced from a secret (`MERGE_QUEUE_TOKEN`), is in scope
-  only in this job, and the default `GITHUB_TOKEN` stays `contents: read`.
+- CHECKOUT REF PINNED TO BASE. `actions/checkout` passes `ref: <base>`, so the processor code
+  comes from the trusted base, not from any PR. Combined with the base-only trigger set above,
+  neither PR-controlled code nor a PR-controlled workflow definition runs while the queue token
+  is in scope. PR code is exercised solely by the ordinary CI workflow, which does not carry the
+  queue token.
+- TOKEN SCOPE. The token is a base-restricted environment secret (`environment: merge-queue`
+  with deployment branches limited to the base), so it is unreadable from any run not on the
+  base and from any workflow that does not name the environment; the default `GITHUB_TOKEN`
+  stays `contents: read`. Configure the environment with the branch restriction only, not
+  required reviewers (which would block the automated runs).
 
 Safe on merge: landing the workflow does not start merging. It runs in PLAN mode (reads, prints,
-no mutation) unless BOTH the `MERGE_QUEUE_TOKEN` secret is set AND the `MERGE_QUEUE_EXECUTE`
-repository variable is `true` (or a manual dispatch sets the `execute` input). With no token the
-job is inert and just prints a notice. Enable execution only after observing the plan. The
-`--timeout` is set well above the longest CI run so a slow but healthy check is not skipped.
+no mutation) unless BOTH the queue token is set AND the `MERGE_QUEUE_EXECUTE` repository variable
+is `true` (or a manual dispatch sets the `execute` input). With no token the job is inert and
+just prints a notice. Enable execution only after observing the plan. The `--timeout` is set well
+above the longest CI run so a slow but healthy check is not skipped.
 
 Because the processor is idempotent and reads live state on every pass, it does not matter if
 triggers are coalesced or a pending run is superseded; at least one run fires after the last
@@ -232,8 +255,11 @@ state change and re-converges from whatever the live state is.
 2. Reuse the shell commands above verbatim from a bun script; they are plain `gh` and `git`.
 3. Pass `--base dev` and `--check <aggregate gate>` as inputs. Add the aggregate status job
    (prerequisite 3) and require exactly it in branch protection.
-4. Set prerequisites 1 and 2 on `dev` (strict up-to-date, and a GitHub App installation token
-   with the trusted-base checkout boundary).
+4. Set prerequisites 1 and 2 on `dev`: strict up-to-date (or an exclusive base writer), a GitHub
+   App installation token stored as a base-restricted environment secret, base-only triggers
+   (push to `dev` + schedule + workflow_dispatch, no plain `pull_request`), and the base-pinned
+   checkout. Both provenance layers apply unchanged; same-repo PRs on AverCare's private repo
+   carry secrets just as frens's do, so do not weaken the trigger set.
 
 ## Scale and limits
 
