@@ -342,6 +342,20 @@ func saveNotes(r Run, m map[string]Note) {
 	}
 }
 
+// stampLayout is the ONE record-stamp format channelAppend/inboxAppend write and
+// every channel.log reader parses. It carries the full date (not just a time of
+// day), as a single RFC3339-style token with no interior space, so a record is
+// anchored to an absolute instant: `frens wait --recent` can no longer read a
+// ~24h-old, same-time-of-day line as recent on a multiday run (withinWindow
+// compares absolute time now.Sub(t), see attention.go). It is deliberately the
+// ONLY place the shape is spelled: the sole parser splitStamp (render.go) does
+// time.ParseInLocation against it, and stripStamp, recentMatch, the gated matcher
+// and the coloured view all route through that one parser, so no reader can be
+// missed when the shape changes. A line that does not parse (a stray or legacy
+// time-only line) degrades safely everywhere: splitStamp returns ok=false, the
+// body comes back whole, and the record is simply never "recent".
+const stampLayout = "2006-01-02T15:04:05"
+
 // channelAppend writes one record to channel.log. channel.log is strictly
 // line-oriented — `frens log`, `frens inbox`, and `frens wait`/waitMatch all read
 // it one physical line per record — so a body with embedded newlines (a multiline
@@ -358,7 +372,7 @@ func channelAppend(r Run, line string) {
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "[%s] %s\n", time.Now().Format("15:04:05"), oneline(line))
+	fmt.Fprintf(f, "[%s] %s\n", time.Now().Format(stampLayout), oneline(line))
 }
 
 // inboxAppend writes one record to a role's inbox log. Like channel.log the inbox
@@ -373,7 +387,7 @@ func inboxAppend(r Run, role, from, msg string) {
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "[%s] %s: %s\n", time.Now().Format("15:04:05"), from, oneline(msg))
+	fmt.Fprintf(f, "[%s] %s: %s\n", time.Now().Format(stampLayout), from, oneline(msg))
 }
 
 // ---- say / done ------------------------------------------------------------

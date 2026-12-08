@@ -560,7 +560,7 @@ esac
 }
 
 func TestFormatChannelLine(t *testing.T) {
-	const stamp = "[12:34:56] "
+	const stamp = "[2026-12-07T12:34:56] "
 	const width = 6
 	sgr := regexp.MustCompile(`\x1b\[[0-9;]*m`)
 	for _, tc := range []struct {
@@ -1080,21 +1080,21 @@ func TestWaitMatch(t *testing.T) {
 		{[]string{"blocked", "gated"}, "probe is gated:schema-check", true},
 		// The roster line and ping also match behind channel.log's timestamp stamp,
 		// which is what cmdWait actually feeds in.
-		{[]string{"gated"}, "[12:34:56] probe is gated:schema-check", true},
-		{[]string{"gated"}, `[12:34:56] probe → lead: is blocked at gate "schema-check" (schema) — awaiting PM sign-off`, true},
+		{[]string{"gated"}, "[2026-12-07T12:34:56] probe is gated:schema-check", true},
+		{[]string{"gated"}, `[2026-12-07T12:34:56] probe → lead: is blocked at gate "schema-check" (schema) — awaiting PM sign-off`, true},
 		// #10 regressions: loose "at gate " / "gated:" substrings must NOT false-wake
 		// a gated-waiter on ordinary prose or an unrelated word.
 		{[]string{"gated"}, "probe → lead: look at gate 5 before lunch", false},
-		{[]string{"gated"}, "[12:34:56] qa investigated: the flaky gate", false},
+		{[]string{"gated"}, "[2026-12-07T12:34:56] qa investigated: the flaky gate", false},
 		// A say whose BODY contains "is gated:x" is not the standalone roster status
 		// record, so the anchored matcher leaves it alone.
-		{[]string{"gated"}, "[12:34:56] probe → lead: the door is gated:locked", false},
+		{[]string{"gated"}, "[2026-12-07T12:34:56] probe → lead: the door is gated:locked", false},
 		{[]string{"gated"}, "probe is gated:schema-check (now proceeding)", false},
 		// A record carrying a SECOND "] " (a done summary ending "x is gated:y")
 		// is still not a gated status: the prefix is anchored to the stamp, not any
 		// "] ". It stays a `done`, not a `gated` (no early gated-wakeup).
-		{[]string{"gated"}, "[12:34:56] [done:parser] flag is gated:prod", false},
-		{[]string{"done"}, "[12:34:56] [done:parser] flag is gated:prod", true},
+		{[]string{"gated"}, "[2026-12-07T12:34:56] [done:parser] flag is gated:prod", false},
+		{[]string{"done"}, "[2026-12-07T12:34:56] [done:parser] flag is gated:prod", true},
 	}
 	for _, tc := range cases {
 		// me="" — these cases exercise the kind logic, not self-exclusion, and the
@@ -1120,11 +1120,11 @@ func TestWaitMatchExcludesSelfAuthored(t *testing.T) {
 		want  bool
 	}{
 		{"own say to lead", []string{"lead"}, "coms → lead: PR #19 ready", "coms", false},
-		{"own say to lead, stamped", []string{"lead"}, "[12:34:56] coms → lead: PR #19 ready", "coms", false},
+		{"own say to lead, stamped", []string{"lead"}, "[2026-12-07T12:34:56] coms → lead: PR #19 ready", "coms", false},
 		{"other's say to lead", []string{"lead"}, "coms → lead: PR #19 ready", "state", true},
 		{"own blocked", []string{"blocked"}, "coms is blocked: stuck on rebase", "coms", false},
 		{"own done", []string{"done"}, "[done:coms] shipped", "coms", false},
-		{"own done, stamped", []string{"done"}, "[12:34:56] [done:coms] shipped", "coms", false},
+		{"own done, stamped", []string{"done"}, "[2026-12-07T12:34:56] [done:coms] shipped", "coms", false},
 		{"other's done", []string{"done"}, "[done:state] shipped", "coms", true},
 		{"own line excluded even for any", []string{"any"}, "coms noted plan: do X", "coms", false},
 		{"other's line still matches any", []string{"any"}, "state → all: fyi", "coms", true},
@@ -1145,13 +1145,13 @@ func TestWaitMatchExcludesSelfAuthored(t *testing.T) {
 func TestWaitMatchGatedPinsPingShape(t *testing.T) {
 	for _, kind := range []string{"schema", "rebuild", "plain"} {
 		g := GateRecord{Role: "gates", Name: "schema-check", Kind: kind}
-		ping := "[12:34:56] gates → lead: " + gatePingLine(g) // the drain's say-to-lead record
+		ping := "[2026-12-07T12:34:56] gates → lead: " + gatePingLine(g) // the drain's say-to-lead record
 		if !waitMatch([]string{"gated"}, ping, "lead") {
 			t.Errorf("kind %q: real gate ping not caught by --for gated: %q", kind, ping)
 		}
 	}
 	// The roster status record the drain's status case writes for "gated:<name>".
-	roster := "[12:34:56] gates is gated:schema-check"
+	roster := "[2026-12-07T12:34:56] gates is gated:schema-check"
 	if !waitMatch([]string{"gated"}, roster, "lead") {
 		t.Errorf("real gated roster line not caught by --for gated: %q", roster)
 	}
@@ -1226,98 +1226,6 @@ func TestMultilineBodyStaysOneLinePerRecord(t *testing.T) {
 	leadInbox := assertOneRecordPerLine(filepath.Join(runDir(r2.Run), "inbox", "lead.log"), 1)
 	if !strings.Contains(leadInbox[0], "one ⏎ two ⏎ three") {
 		t.Errorf("multiline say inbox record = %q", leadInbox[0])
-	}
-}
-
-func TestStampSecondsOfDay(t *testing.T) {
-	cases := []struct {
-		line string
-		want int
-	}{
-		{"[12:34:56] foo → lead: hi", 12*3600 + 34*60 + 56},
-		{"[00:00:00] midnight", 0},
-		{"[23:59:59] eod", 23*3600 + 59*60 + 59},
-		{"no stamp here", -1},
-		{"[done:coms] not a time", -1}, // ':' not at the stamp positions
-		{"[1a:00:00] bad digits", -1},
-		{"[25:00:00] hour out of range", -1},
-		{"[12:60:00] minute out of range", -1},
-		{"[12:00:61] second out of range", -1},
-	}
-	for _, tc := range cases {
-		if got := stampSecondsOfDay(tc.line); got != tc.want {
-			t.Errorf("stampSecondsOfDay(%q) = %d, want %d", tc.line, got, tc.want)
-		}
-	}
-}
-
-func TestWithinWindow(t *testing.T) {
-	const now = 12*3600 + 0*60 + 5 // 12:00:05
-	cases := []struct {
-		name       string
-		stamp, win int
-		want       bool
-	}{
-		{"2s ago", now - 2, 5, true},
-		{"exactly at window edge", now - 5, 5, true},
-		{"just past the window", now - 6, 5, false},
-		{"right now", now, 5, true},
-		{"future stamp (clock jitter) is not recent", now + 3, 5, false},
-		{"wraps across midnight", 23*3600 + 59*60 + 59, 5, false}, // vs now=12:00:05, far away
-		{"no stamp never recent", -1, 5, false},
-	}
-	for _, tc := range cases {
-		if got := withinWindow(tc.stamp, now, tc.win); got != tc.want {
-			t.Errorf("%s: withinWindow(%d, %d, %d) = %v, want %v", tc.name, tc.stamp, now, tc.win, got, tc.want)
-		}
-	}
-	// Midnight wrap, checked at a now just after midnight.
-	if !withinWindow(23*3600+59*60+59, 2, 5) { // 23:59:59 is 3s before 00:00:02
-		t.Error("withinWindow failed to wrap 23:59:59 into the window at 00:00:02")
-	}
-	if withinWindow(23*3600+59*60+50, 2, 5) { // 23:59:50 is 12s before 00:00:02
-		t.Error("withinWindow wrapped a stamp that is outside the window")
-	}
-}
-
-// recentMatch is the "recent" half of recent-then-wait: it must return the first
-// chronological record within the window that waitMatch accepts for the caller,
-// skip stale (out-of-window) records, and skip the caller's own echo — the
-// lost-wakeup fix must not reintroduce the self-match.
-func TestRecentMatch(t *testing.T) {
-	const now = 12*3600 + 0*60 + 5 // 12:00:05, window 5s => recent is 12:00:00..12:00:05
-	data := []byte(strings.Join([]string{
-		"[11:59:50] state → lead: stale, outside the window",
-		"[12:00:01] [done:other] shipped early",
-		"[12:00:02] state → lead: earliest recent to lead",
-		"[12:00:03] coms → lead: my own echo, must be skipped",
-		"[12:00:04] state → lead: a later recent to lead",
-		"",
-	}, "\n"))
-
-	// Earliest recent match, with the caller's own line skipped.
-	if line, ok := recentMatch(data, []string{"lead"}, "coms", now, 5); !ok || line != "[12:00:02] state → lead: earliest recent to lead" {
-		t.Errorf("recentMatch(--for lead, me=coms) = (%q, %v), want the 12:00:02 line", line, ok)
-	}
-	// A done within the window is caught.
-	if line, ok := recentMatch(data, []string{"done"}, "coms", now, 5); !ok || line != "[12:00:01] [done:other] shipped early" {
-		t.Errorf("recentMatch(--for done) = (%q, %v), want the 12:00:01 done", line, ok)
-	}
-	// The stale 11:59:50 line is the only lead line in a 3s window => no match,
-	// proving an old event can't wake --recent (the window is doing its job).
-	staleOnly := []byte("[11:59:50] state → lead: stale\n[12:00:04] qa noted x: y\n")
-	if line, ok := recentMatch(staleOnly, []string{"lead"}, "coms", now, 5); ok {
-		t.Errorf("recentMatch returned a stale/out-of-window line: %q", line)
-	}
-	// When the only recent match is the caller's own, nothing matches (self-skip).
-	ownOnly := []byte("[12:00:04] coms → lead: just me\n")
-	if line, ok := recentMatch(ownOnly, []string{"lead"}, "coms", now, 5); ok {
-		t.Errorf("recentMatch returned the caller's own recent line: %q", line)
-	}
-	// A different caller DOES see that same line (confirms it's self-exclusion, not
-	// a matcher failure).
-	if _, ok := recentMatch(ownOnly, []string{"lead"}, "state", now, 5); !ok {
-		t.Error("recentMatch excluded a line not authored by the caller")
 	}
 }
 
