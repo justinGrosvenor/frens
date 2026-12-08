@@ -372,7 +372,17 @@ func channelAppend(r Run, line string) {
 		return
 	}
 	defer f.Close()
-	fmt.Fprintf(f, "[%s] %s\n", time.Now().Format(stampLayout), oneline(line))
+	stamped := fmt.Sprintf("[%s] %s", time.Now().Format(stampLayout), oneline(line))
+	fmt.Fprintln(f, stamped)
+	// Mirror the line to the hub pane when the hub-drain installed a sink, so that
+	// pane reads like `frens channel` (decoded, aligned, coloured) instead of the
+	// raw base64 wire frames rex echoes into its stdin. hubDisplay is nil
+	// everywhere else (`frens init`, tests), where channelAppend must stay silent on
+	// stdout. It is only ever called on the drain's single writer goroutine, so no
+	// synchronisation is needed.
+	if hubDisplay != nil {
+		hubDisplay(stamped)
+	}
 }
 
 // inboxAppend writes one record to a role's inbox log. Like channel.log the inbox

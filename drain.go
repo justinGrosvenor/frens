@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -65,12 +66,68 @@ type dispatcher func(block, harness, from, msg string)
 // so the worker can always deposit its note without blocking — no deadlock.
 const deliveryQueueDepth = 256
 
+// hubDisplay, when non-nil, renders one channel.log line (exactly as
+// channelAppend just wrote it) to the hub pane. cmdHubDrain installs it so that
+// pane reads like `frens channel` — decoded, aligned, coloured — instead of the
+// raw base64 wire frames rex echoes into its stdin. It stays nil for `frens init`
+// and tests, where channelAppend must not touch stdout. It is only ever called on
+// the drain's single writer goroutine, so it needs no synchronisation.
+var hubDisplay func(stampedLine string)
+
 func cmdHubDrain(args []string) {
 	_, fl := parse(args)
 	r := loadRun(fl["run"])
 	members := loadRoster(r)
-	fmt.Printf("frens hub draining run %s — goal: %s\n", r.Run, r.Goal)
+	color := colorEnabled()
+
+	// rex relays each wire frame by typing it into this process's stdin; a
+	// terminal echoes that input, and that echo is the raw base64 a human was
+	// seeing in the hub pane. Silence the echo (best-effort; a no-op when stdin is
+	// not a tty) and render a decoded, channel-style line per frame via hubDisplay
+	// below instead. The base64 WIRE encoding itself is unchanged — only the
+	// human-facing display decodes.
+	restoreEcho := silenceInputEcho(os.Stdin)
+	defer restoreEcho()
+
+	fmt.Println(paint(fmt.Sprintf("frens hub — %s", r.Run), color, 1))
+	if r.Goal != "" {
+		fmt.Println(dim("goal: "+oneline(r.Goal), color))
+	}
+	hubDisplay = func(stamped string) {
+		// Width tracks the live roster so columns align as roles join, exactly like
+		// cmdChannel. loadRoster is cheap next to coms volume and always current:
+		// join/status/done save the roster before the channelAppend that displays here.
+		fmt.Println(formatChannelLine(stamped, roleColWidth(loadRoster(r)), color))
+	}
+	defer func() { hubDisplay = nil }()
+
 	drainLoop(r, os.Stdin, members, deliver)
+}
+
+// silenceInputEcho turns off terminal echo on the hub pane's stdin so the raw
+// wire frames rex types into it are not shown; the hub renders a decoded line per
+// frame instead (see cmdHubDrain). It shells out to stty — stdlib-only, portable
+// across macOS and Linux, and consistent with how the rest of frens drives rex and
+// git. Best-effort: when stdin is not a character device (tests, a pipe) it is a
+// no-op. Returns a restore func that turns echo back on.
+func silenceInputEcho(f *os.File) func() {
+	if !isCharDevice(f) {
+		return func() {}
+	}
+	stty := func(arg string) {
+		cmd := exec.Command("stty", arg)
+		cmd.Stdin = f
+		_ = cmd.Run()
+	}
+	stty("-echo")
+	return func() { stty("echo") }
+}
+
+// isCharDevice reports whether f is a character device (a terminal), as opposed
+// to a pipe or regular file. Used to keep silenceInputEcho a no-op off a tty.
+func isCharDevice(f *os.File) bool {
+	fi, err := f.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 // drainLoop is the single-writer coordinator. It is the ONLY goroutine that
@@ -204,7 +261,7 @@ func drainLineDispatched(r Run, members []Member, pending map[string][]pendingMs
 	}
 	switch f[0] {
 	case "chunk":
-		return drainChunk(r, members, pending, chunks, dispatch, f, line)
+		return drainChunk(r, members, pending, chunks, dispatch, f)
 	case "say":
 		if len(f) < 4 {
 			return members
@@ -229,7 +286,6 @@ func drainLineDispatched(r Run, members []Member, pending map[string][]pendingMs
 			dispatch(t[1], harnessFor(members, t[0]), from, msg)
 			inboxAppend(r, t[0], from, msg)
 		}
-		fmt.Printf("· say %s→%s: %s\n", from, to, oneline(msg))
 	case "note":
 		if len(f) < 4 {
 			return members
@@ -245,7 +301,6 @@ func drainLineDispatched(r Run, members []Member, pending map[string][]pendingMs
 		// A note is recorded context, not a broadcast turn: record it on the
 		// channel but do NOT deliver into any pane.
 		channelAppend(r, fmt.Sprintf("%s noted %s: %s", from, key, value))
-		fmt.Printf("· note %s %s: %s\n", from, key, oneline(value))
 	case "join":
 		if len(f) < 4 {
 			return members
@@ -255,7 +310,6 @@ func drainLineDispatched(r Run, members []Member, pending map[string][]pendingMs
 		members = append(members, Member{Role: role, Harness: harness, Block: block, Status: "working", Slice: slice})
 		saveRoster(r, members)
 		channelAppend(r, fmt.Sprintf("%s joined (%s) — %s", role, harness, oneline(slice)))
-		fmt.Printf("· join %s (%s) %s\n", role, harness, block)
 		// Flush any messages that arrived for this role before it joined.
 		if queued := pending[role]; len(queued) > 0 {
 			for _, pm := range queued {
@@ -281,7 +335,6 @@ func drainLineDispatched(r Run, members []Member, pending map[string][]pendingMs
 		for _, t := range resolveTargets(r, members, "all", role) {
 			dispatch(t[1], harnessFor(members, t[0]), role, "[done] "+summary)
 		}
-		fmt.Printf("· done %s: %s\n", role, oneline(summary))
 	case "status":
 		// A fren raising or clearing its hand (frens blocked / frens working).
 		// The hub is the single writer of roster status; a blocked status is also
@@ -311,9 +364,11 @@ func drainLineDispatched(r Run, members []Member, pending map[string][]pendingMs
 		} else {
 			channelAppend(r, fmt.Sprintf("%s is %s", role, state))
 		}
-		fmt.Printf("· status %s %s\n", role, state)
 	default:
-		fmt.Printf("· ignored: %s\n", line)
+		// An unrecognised verb. Record it on the channel (so the hub shows it
+		// decoded, like everything else) rather than printing the raw frame, which
+		// could carry a base64 payload into the human-read pane.
+		channelAppend(r, fmt.Sprintf("(ignored unknown frame: verb %q, %d fields)", f[0], len(f)))
 	}
 	return members
 }
@@ -324,7 +379,7 @@ func drainLineDispatched(r Run, members []Member, pending map[string][]pendingMs
 // as if it had arrived whole. Out-of-order and duplicate seqs are safe (parts is
 // keyed by seq); a bad or inconsistent frame is dropped without corrupting the
 // buffer, which is also bounded (see boundChunks).
-func drainChunk(r Run, members []Member, pending map[string][]pendingMsg, chunks map[string]*chunkReasm, dispatch dispatcher, f []string, line string) []Member {
+func drainChunk(r Run, members []Member, pending map[string][]pendingMsg, chunks map[string]*chunkReasm, dispatch dispatcher, f []string) []Member {
 	if len(f) < 5 {
 		return members
 	}
@@ -336,7 +391,9 @@ func drainChunk(r Run, members []Member, pending map[string][]pendingMsg, chunks
 	// so either way accepting it would count a bad frame toward completion —
 	// silently truncating the reassembled line and evading the byte accounting.
 	if err1 != nil || err2 != nil || total <= 0 || seq < 0 || seq >= total || part == "" {
-		fmt.Printf("· chunk: bad frame %q\n", oneline(line))
+		// Record the drop on the channel rather than printing the raw frame, whose
+		// payload is base64 and must not reach the human-read hub pane.
+		channelAppend(r, fmt.Sprintf("(dropped malformed chunk frame for %q)", f[1]))
 		return members
 	}
 	st := chunks[id]
@@ -369,7 +426,9 @@ func drainChunk(r Run, members []Member, pending map[string][]pendingMsg, chunks
 			sb.WriteString(st.parts[i])
 		}
 		delete(chunks, id)
-		fmt.Printf("· chunk %s complete (%d parts, %d bytes)\n", id, st.total, sb.Len())
+		// No diagnostic print here: the reassembled line is fed straight back
+		// through the dispatcher below, so it surfaces decoded on the channel (and
+		// in the hub) exactly as if it had arrived whole — no base64, no `·` noise.
 		return drainLineDispatched(r, members, pending, chunks, dispatch, sb.String())
 	}
 	// Still incomplete: enforce the reassembly-buffer bounds, which may evict the
