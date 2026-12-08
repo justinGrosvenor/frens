@@ -152,11 +152,97 @@ func submitDelay(harness string, textLen int, base time.Duration) time.Duration 
 	return d
 }
 
+// maxSubmitAttempts bounds how many times deliver presses Enter while confirming
+// a handoff landed. The first press after submitDelay almost always submits; the
+// extra presses are the safety net for a pane that ate the Enter (codex racing a
+// long paste). Kept small so a genuinely stuck pane can't stall the drain for
+// long — after the last attempt deliver gives up and says so on the channel.
+const maxSubmitAttempts = 3
+
+// confirmDelayDur is how long deliver waits after an Enter before capturing the
+// target pane to check whether the composer cleared. It must outlast the TUI's
+// submit-and-redraw so the capture reflects the post-Enter state. Tunable via
+// FRENS_CONFIRM_DELAY_MS (milliseconds, default 250); a non-numeric or negative
+// value falls back to the default. A package var (not const) so tests can zero it.
+var confirmDelayDur = loadConfirmDelay()
+
+func loadConfirmDelay() time.Duration {
+	d := 250 * time.Millisecond
+	if v := env("FRENS_CONFIRM_DELAY_MS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			d = time.Duration(n) * time.Millisecond
+		}
+	}
+	return d
+}
+
+// submitConfirmable reports whether a harness renders an input composer that
+// clears when a message is submitted, so deliver can confirm the handoff by
+// capturing the pane (see composerUnsubmitted). The shell harness and unknown
+// panes have no such composer, so confirmation is skipped for them and deliver
+// falls back to a single best-effort Enter.
+func submitConfirmable(harness string) bool {
+	switch harness {
+	case "claude", "cc", "codex", "opencode":
+		return true
+	default:
+		return false
+	}
+}
+
+// captureTailLines is how many trailing non-empty lines of a pane capture make up
+// the "composer region" deliver compares before and after Enter. A TUI composer is
+// a small box at the bottom (border + input, a few rows even after --unwrap), so a
+// handful of lines covers it without reaching far up into the transcript.
+const captureTailLines = 6
+
+// captureTail returns the last captureTailLines non-empty lines of a `rex capture
+// --trim --unwrap` dump, joined by newlines — the bottom-of-screen region that
+// holds the composer. Pure, so deliver's confirmation logic is unit-testable
+// without a live pane.
+func captureTail(capture string) string {
+	var nonEmpty []string
+	for _, ln := range strings.Split(capture, "\n") {
+		if strings.TrimSpace(ln) != "" {
+			nonEmpty = append(nonEmpty, ln)
+		}
+	}
+	if len(nonEmpty) > captureTailLines {
+		nonEmpty = nonEmpty[len(nonEmpty)-captureTailLines:]
+	}
+	return strings.Join(nonEmpty, "\n")
+}
+
+// composerUnsubmitted reports whether the pasted text is still sitting in the
+// composer — i.e. the Enter did not submit it. It compares the composer region
+// before the Enter (pre, where the paste is known to sit) with the region after
+// (post). A successful submit always clears the paste from the composer AND shifts
+// the bottom of the screen, so an unchanged region that still shows the delivered
+// text means the handoff did not land. Comparing pre vs post (rather than merely
+// looking for the text) avoids a false alarm from the submitted copy that scrolls
+// up into the transcript. Pure and capture-only, so it is unit-testable.
+func composerUnsubmitted(pre, post, text string) bool {
+	preTail := captureTail(pre)
+	if text == "" || !strings.Contains(preTail, text) {
+		// The paste never showed in the composer region (scrolled off, or a harness
+		// renders it elsewhere): this signal can't speak to it, so don't claim a
+		// failure — treat it as submitted and move on.
+		return false
+	}
+	return captureTail(post) == preTail
+}
+
 // deliver types a message into a fren's own pane (its next turn). The delay
 // between the text send and the enter lets the TUI ingest the paste first before
 // the enter submits it; the wait is harness- and length-aware (see submitDelay),
 // because codex eats an enter that races a long paste. (push() deliberately has no
 // such delay — its target is a line reader, not a TUI.)
+//
+// For a TUI harness (submitConfirmable) deliver does not trust that one Enter
+// submitted: it snapshots the composer, presses Enter, and re-captures to confirm
+// the paste cleared. If it did not, the Enter raced the paste — deliver retries up
+// to maxSubmitAttempts, and if the composer still shows the message it says so on
+// the channel, so a dropped handoff is detected and surfaced, never silently lost.
 //
 // It uses rexTry, never rexOut: a pane that has closed — or that lives on a host
 // the local rex server can't reach (remote placement) — must not take down the
@@ -172,9 +258,44 @@ func deliver(r Run, block, harness, from, msg string) {
 		return
 	}
 	time.Sleep(submitDelay(harness, len(text), deliverDelayDur))
-	if _, err := rexTry("send-key", "-b", block, "enter"); err != nil {
-		channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, err))
+
+	// No confirmable composer (shell / unknown pane): single best-effort Enter.
+	if !submitConfirmable(harness) {
+		if _, err := rexTry("send-key", "-b", block, "enter"); err != nil {
+			channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, err))
+		}
+		return
 	}
+
+	// Snapshot the composer with the paste in it, to compare against after Enter.
+	pre, err := rexTry("capture", "-b", block, "--trim", "--unwrap")
+	if err != nil {
+		// Can't capture the pane to confirm — fall back to a single Enter and note
+		// that the handoff is unconfirmed rather than pretending it succeeded.
+		if _, errEnter := rexTry("send-key", "-b", block, "enter"); errEnter != nil {
+			channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, errEnter))
+			return
+		}
+		channelAppend(r, fmt.Sprintf("(delivery to %s unconfirmed: %v)", block, err))
+		return
+	}
+
+	for attempt := 1; attempt <= maxSubmitAttempts; attempt++ {
+		if _, err := rexTry("send-key", "-b", block, "enter"); err != nil {
+			channelAppend(r, fmt.Sprintf("(delivery to %s failed: %v)", block, err))
+			return
+		}
+		time.Sleep(confirmDelayDur)
+		post, err := rexTry("capture", "-b", block, "--trim", "--unwrap")
+		if err != nil {
+			channelAppend(r, fmt.Sprintf("(delivery to %s unconfirmed: %v)", block, err))
+			return
+		}
+		if !composerUnsubmitted(pre, post, text) {
+			return // composer cleared — the message submitted
+		}
+	}
+	channelAppend(r, fmt.Sprintf("(delivery to %s may not have submitted: composer still shows the message after %d attempts)", block, maxSubmitAttempts))
 }
 
 func oneline(s string) string {

@@ -777,6 +777,149 @@ func TestSubmitDelay(t *testing.T) {
 	}
 }
 
+func TestSubmitConfirmable(t *testing.T) {
+	for _, h := range []string{"claude", "cc", "codex", "opencode"} {
+		if !submitConfirmable(h) {
+			t.Errorf("submitConfirmable(%q) = false, want true", h)
+		}
+	}
+	for _, h := range []string{"sh", "", "bash", "unknown"} {
+		if submitConfirmable(h) {
+			t.Errorf("submitConfirmable(%q) = true, want false", h)
+		}
+	}
+}
+
+func TestCaptureTail(t *testing.T) {
+	// Blank lines are dropped and only the last captureTailLines survive, so the
+	// transcript above the composer can't drift the comparison.
+	var b strings.Builder
+	for i := 0; i < captureTailLines+20; i++ {
+		fmt.Fprintf(&b, "line %d\n\n", i) // interleave blanks
+	}
+	got := captureTail(b.String())
+	lines := strings.Split(got, "\n")
+	if len(lines) != captureTailLines {
+		t.Fatalf("captureTail returned %d lines, want %d", len(lines), captureTailLines)
+	}
+	for _, ln := range lines {
+		if strings.TrimSpace(ln) == "" {
+			t.Errorf("captureTail kept a blank line: %q", got)
+		}
+	}
+	if last := lines[len(lines)-1]; last != fmt.Sprintf("line %d", captureTailLines+20-1) {
+		t.Errorf("captureTail last line = %q, want the final non-blank line", last)
+	}
+	// Fewer lines than the window: everything non-blank is kept, in order.
+	if got := captureTail("a\n\nb\n"); got != "a\nb" {
+		t.Errorf("captureTail(short) = %q, want %q", got, "a\nb")
+	}
+}
+
+func TestComposerUnsubmitted(t *testing.T) {
+	const text = "[frens lead → you] run the schema check"
+	withText := "transcript\n╭──────╮\n│ > " + text + " │\n╰──────╯"
+	cleared := "transcript\n" + text + "\n╭──────╮\n│ >  │\n╰──────╯" // submitted copy moved into the transcript, composer empty
+	for _, tc := range []struct {
+		name, pre, post, text string
+		want                  bool
+	}{
+		// Composer unchanged and still holding the paste: Enter did not submit.
+		{"unchanged holds text", withText, withText, text, true},
+		// Composer cleared (and the copy scrolled into the transcript): submitted.
+		{"cleared is submitted", withText, cleared, text, false},
+		// The submitted copy is visible in post, but the pre→post change means it
+		// is NOT a false "still pending" — this is the trap pre/post diffing avoids.
+		{"text in transcript not flagged", withText, cleared, text, false},
+		// Paste never showed in pre's composer region: no signal, treat as sent.
+		{"text absent from pre", "transcript\n> idle", "transcript\n> idle", text, false},
+		{"empty text", withText, withText, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := composerUnsubmitted(tc.pre, tc.post, tc.text); got != tc.want {
+				t.Errorf("composerUnsubmitted(%q) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestDeliverConfirmsSubmission drives deliver() against a fake Rex whose capture
+// output flips from "composer holds the paste" to "composer cleared" after a set
+// number of captures, exercising fix 2: deliver presses Enter, confirms via
+// capture, retries when the paste is still pending, and — only when it never
+// clears — records a channel warning so the handoff is never silently dropped.
+func TestDeliverConfirmsSubmission(t *testing.T) {
+	prevDeliver, prevConfirm := deliverDelayDur, confirmDelayDur
+	deliverDelayDur, confirmDelayDur = 0, 0 // the fake Rex has no real TUI to wait for
+	t.Cleanup(func() { deliverDelayDur, confirmDelayDur = prevDeliver, prevConfirm })
+
+	// capture returns the composer WITH the paste until CLEAR_AFTER captures have
+	// happened, then returns it cleared. send stashes the pasted text so capture
+	// can echo it back; send-key appends to the enter log.
+	const rex = `#!/bin/sh
+case "$1" in
+	send) printf '%s' "$4" > "$LAST_TEXT" ;;
+	send-key) printf 'enter\n' >> "$ENTERS" ;;
+	capture)
+		n=$(cat "$CAPN" 2>/dev/null || echo 0); n=$((n + 1)); printf '%s' "$n" > "$CAPN"
+		if [ "$n" -gt "$CLEAR_AFTER" ]; then
+			printf 'transcript\n> \nbottom\n'
+		else
+			printf 'transcript\n> %s\nbottom\n' "$(cat "$LAST_TEXT")"
+		fi ;;
+esac
+exit 0
+`
+	for _, tc := range []struct {
+		name       string
+		clearAfter string
+		wantEnters int
+		wantWarn   bool
+	}{
+		// Clears on the 3rd capture (pre + one failed post), so the 2nd Enter lands.
+		{"retry then submit", "2", 2, false},
+		// Never clears: deliver exhausts its attempts and warns on the channel.
+		{"never submits", "999", maxSubmitAttempts, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			// Prepend dir so the fake rex wins, but keep the system PATH so the
+			// script's `cat` and friends still resolve.
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			t.Setenv("LAST_TEXT", filepath.Join(dir, "last"))
+			t.Setenv("ENTERS", filepath.Join(dir, "enters"))
+			t.Setenv("CAPN", filepath.Join(dir, "capn"))
+			t.Setenv("CLEAR_AFTER", tc.clearAfter)
+			if err := os.WriteFile(filepath.Join(dir, "rex"), []byte(rex), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			r := Run{Run: "confirm"}
+			if err := os.MkdirAll(runDir(r.Run), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			deliver(r, "pane", "codex", "lead", "run the schema check")
+
+			enters := 0
+			if b, err := os.ReadFile(filepath.Join(dir, "enters")); err == nil {
+				enters = strings.Count(string(b), "enter\n")
+			}
+			if enters != tc.wantEnters {
+				t.Errorf("deliver pressed Enter %d times, want %d", enters, tc.wantEnters)
+			}
+			log, _ := os.ReadFile(channelPath(r))
+			warned := strings.Contains(string(log), "may not have submitted")
+			if warned != tc.wantWarn {
+				t.Errorf("channel warning = %v, want %v: %s", warned, tc.wantWarn, log)
+			}
+			if strings.Contains(string(log), "delivery to pane failed") {
+				t.Errorf("unexpected hard failure logged: %s", log)
+			}
+		})
+	}
+}
+
 func TestWaitMatch(t *testing.T) {
 	cases := []struct {
 		kinds []string
