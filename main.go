@@ -264,7 +264,8 @@ func loadRun(flag string) Run {
 
 func saveRun(r Run) {
 	b, _ := json.MarshalIndent(r, "", "  ")
-	if err := os.WriteFile(filepath.Join(runDir(r.Run), "run.json"), b, 0o644); err != nil {
+	// Atomic: a truncated run.json makes loadRun die() and bricks the whole run.
+	if err := atomicWriteFile(filepath.Join(runDir(r.Run), "run.json"), b, 0o644); err != nil {
 		die("writing run.json: %v", err)
 	}
 }
@@ -307,7 +308,9 @@ func loadRoster(r Run) []Member {
 
 func saveRoster(r Run, m []Member) {
 	b, _ := json.MarshalIndent(m, "", "  ")
-	if err := os.WriteFile(rosterPath(r), b, 0o644); err != nil {
+	// Atomic: the hub rewrites the roster on every join/done/status; a crash
+	// mid-rewrite must not truncate it out from under a concurrent `frens roster`.
+	if err := atomicWriteFile(rosterPath(r), b, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "frens: writing roster.json failed: %v\n", err)
 	}
 }
@@ -333,7 +336,8 @@ func loadNotes(r Run) map[string]Note {
 
 func saveNotes(r Run, m map[string]Note) {
 	b, _ := json.MarshalIndent(m, "", "  ")
-	if err := os.WriteFile(notesPath(r), b, 0o644); err != nil {
+	// Atomic, for the same reason as saveRoster: never leave a half-written board.
+	if err := atomicWriteFile(notesPath(r), b, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "frens: writing notes.json failed: %v\n", err)
 	}
 }

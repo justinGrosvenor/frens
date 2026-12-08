@@ -161,40 +161,18 @@ func gatePingLine(g GateRecord) string {
 func gatesDir(r Run) string              { return filepath.Join(runDir(r.Run), "gates") }
 func gatePath(r Run, role string) string { return filepath.Join(gatesDir(r), role+".gate") }
 
-// writeGate persists a record atomically: it writes a temp file in the same dir
-// and renames it over the final path. The rename is atomic on one filesystem, so
-// a fren polling the record in waitForRelease never observes a half-written file
-// (which would otherwise parse as a truncated record and be skipped — or worse,
-// read as not-yet-released mid-rewrite). The temp name is distinct from the
-// `<role>.gate` readGate looks for, so a leftover temp from a crash is ignored.
+// writeGate persists a record atomically so a fren polling it in waitForRelease
+// never observes a half-written file (which would parse as a truncated record
+// and be skipped — or worse, read as not-yet-released mid-rewrite). It shares
+// the temp-file + rename helper with the JSON state saves; the helper's temp
+// name (".<role>.gate.*.tmp") is distinct from the `<role>.gate` readGate looks
+// for, so a leftover temp from a crash is ignored.
 func writeGate(r Run, g GateRecord) error {
 	if err := os.MkdirAll(gatesDir(r), 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(gatesDir(r), g.Role+".gate.*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.WriteString(formatGate(g)); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	// CreateTemp makes the file 0600; match the run dir's other 0644 state.
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, gatePath(r, g.Role)); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	return nil
+	// CreateTemp makes the file 0600; 0644 matches the run dir's other state.
+	return atomicWriteFile(gatePath(r, g.Role), []byte(formatGate(g)), 0o644)
 }
 
 // readGate loads a role's current gate record, or (zero, false) if none exists or
