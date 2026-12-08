@@ -16,6 +16,16 @@ Start with a read-only review of a repository. You'll need Git, Go 1.23 or
 later, the Rex CLI, and a signed-in agent CLI on your PATH. The example uses
 Claude Code.
 
+Install the latest published build:
+
+```sh
+go install github.com/justinGrosvenor/frens@latest
+export PATH="$(go env GOPATH)/bin:$PATH"
+frens --version
+```
+
+Or build from source, which adds a version stamp:
+
 ```sh
 git clone https://github.com/justinGrosvenor/frens.git
 cd frens
