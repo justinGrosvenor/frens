@@ -229,6 +229,12 @@ const (
 //   - the region changed → submitObserved: a submit always clears the paste and
 //     shifts the screen, so any change means it went. (This is also why the
 //     submitted copy scrolling up into the transcript is not a false "pending".)
+//     Known narrow limit: because *any* change reads as submitted, a composer
+//     whose footer churns on its own (a clock/spinner) could mask a real submit
+//     failure. Telling that apart needs composer-region delineation, not a tail
+//     diff — out of proportion here, and the opposite error (a false "stuck"
+//     alarm) is the one worth avoiding, since the text genuinely does scroll away
+//     on submit.
 //   - unchanged and pre still shows the delivered text verbatim → submitPending:
 //     definitively still sitting in the composer, so retry.
 //   - unchanged but the text can't be found → submitUnobservable: e.g. a long or
