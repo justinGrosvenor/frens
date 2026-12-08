@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ---- log / roster: human-facing rendering --------------------------------
@@ -55,9 +56,11 @@ func cmdRoster(args []string) {
 // them. All colour flows through paint(), so NO_COLOR (or any non-TTY caller)
 // disables every escape by flipping one bool and the layout stays identical.
 
-// stampWidth is the visible width of the "15:04:05" timestamp channelAppend
-// prepends; the header indents its roster rows by the same gutter so the role
-// column lines up under the body's role column.
+// stampWidth is the visible width of the time-of-day ("15:04:05") that the
+// coloured view shows in its gutter. channelAppend now stores a full dated stamp
+// (stampLayout), but formatChannelLine renders only the time part, so this width
+// is unchanged; the header indents its roster rows by the same gutter so the
+// role column lines up under the body's role column.
 const stampWidth = 8
 
 func stampGutter() string { return strings.Repeat(" ", stampWidth+2) }
@@ -128,32 +131,32 @@ func targetTag(to string, color bool) string {
 	return paint(to, color, roleColor(to))
 }
 
-// looksLikeStamp reports whether s is an "HH:MM:SS" clock stamp — exactly the
-// shape channelAppend writes. It guards splitStamp so a body that merely starts
-// with a bracket (e.g. "[done:qa] …") is NOT mistaken for a timestamped line.
-func looksLikeStamp(s string) bool {
-	if len(s) != 8 || s[2] != ':' || s[5] != ':' {
-		return false
-	}
-	for _, i := range [...]int{0, 1, 3, 4, 6, 7} {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// splitStamp peels the "[HH:MM:SS] " prefix channelAppend writes, returning the
-// timestamp and the body. The bracket content must be a real clock stamp, so a
-// bare "[done:role] …" line keeps its marker; a line without the prefix comes
-// back as ("", line), so the formatter also works on bare bodies (for tests).
-func splitStamp(line string) (stamp, body string) {
+// splitStamp is the ONE parser for the record stamp channelAppend/inboxAppend
+// write (stampLayout, defined in main.go). It peels a leading "[<stamp>] "
+// prefix, returning the parsed instant, the remaining body, and ok. EVERY
+// channel.log reader routes through it, so the stamp shape lives in exactly one
+// place and no future change can miss a reader:
+//   - the coloured view (formatChannelLine) uses t for the gutter,
+//   - stripStamp (attention.go) feeds authoredBy/waitMatch the record body,
+//   - recentMatch (attention.go) uses t for the --recent window.
+//
+// The bracket content is parsed in time.Local, matching the writer's local
+// time.Now(), so now.Sub(t) is a true wall-clock age (see withinWindow). A line
+// whose bracket content is not a stampLayout instant — a bare body, a stamp-less
+// "[done:role] …" marker, or a legacy time-only "[HH:MM:SS] " line left by an
+// older binary in a mixed file — comes back as (zero, line, false): every caller
+// then treats it as un-stamped (body kept whole, never "recent", gutter omitted)
+// and nothing slices or Atois a short token. That safe degradation is the
+// whole-tree backward-compatibility floor.
+func splitStamp(line string) (t time.Time, body string, ok bool) {
 	if strings.HasPrefix(line, "[") {
-		if i := strings.Index(line, "] "); i > 0 && looksLikeStamp(line[1:i]) {
-			return line[1:i], line[i+2:]
+		if i := strings.Index(line, "] "); i > 0 {
+			if parsed, err := time.ParseInLocation(stampLayout, line[1:i], time.Local); err == nil {
+				return parsed, line[i+2:], true
+			}
 		}
 	}
-	return "", line
+	return time.Time{}, line, false
 }
 
 // splitActor peels the leading actor (the first whitespace-delimited token) from
@@ -190,10 +193,13 @@ func splitActor(body string) (actor, rest string) {
 //	lead opened the team — goal: …       the opening line
 //	chunk <msgid> <seq> <total> <b64>    a stray transport frame (collapsed)
 func formatChannelLine(line string, width int, color bool) string {
-	ts, body := splitStamp(line)
+	t, body, ok := splitStamp(line)
 	left := ""
-	if ts != "" {
-		left = dim(ts, color) + "  "
+	if ok {
+		// The stored stamp is dated (stampLayout); this coloured view renders only
+		// the time part so the gutter stays stampWidth-narrow and aligned, while the
+		// raw channel.log line keeps the full date (that is what `frens log` prints).
+		left = dim(t.Format("15:04:05"), color) + "  "
 	}
 
 	// Anchored shapes first (they have no leading actor token), then shapes
