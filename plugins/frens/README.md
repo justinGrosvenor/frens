@@ -15,6 +15,6 @@ Start a new Claude Code session in Rex and enter
 from `skills/frens/SKILL.md` in this plugin. Every team member communicates
 through the CLI.
 
-To register the marketplace directly from GitHub, use
-`claude plugin marketplace add justinGrosvenor/frens` in place of the local
-marketplace command. Then install `frens@frens-marketplace` as above.
+If you have read access to the GitHub repository, you can also register it
+with `claude plugin marketplace add justinGrosvenor/frens`. Then install
+`frens@frens-marketplace` as above.
