@@ -204,10 +204,10 @@ func planCleanup(wts []worktreeMeta, risks map[string]worktreeRisk) []cleanupDec
 	return out
 }
 
-// allDone reports whether every roster member is `done` — the gate cleanup must
-// clear before it removes anything without --force. The second return lists the
-// not-done members as "role(status)" for the refusal message. An empty roster
-// is done (nothing in flight). Pure.
+// allDone reports whether every roster member is `done` — the gate `frens end`
+// must clear before it closes the tab. The second return lists the not-done
+// members as "role(status)" for the refusal message. An empty roster is done
+// (nothing in flight). Pure.
 func allDone(members []Member) (bool, []string) {
 	var pending []string
 	for _, m := range members {
@@ -218,23 +218,79 @@ func allDone(members []Member) (bool, []string) {
 	return len(pending) == 0, pending
 }
 
+// cleanupPending returns the owners of the given worktrees that are NOT known to
+// be `done`, formatted "role(status)". It is the scoped gate for `cleanup
+// --role X`: the worktree set is already filtered to X, so only X's owner is
+// consulted — other frens' statuses don't block a per-owner reclaim. A worktree
+// whose role has no roster row counts as pending — "role(no roster row)" —
+// because cmdAdd records a worktree before its fren joins (the join is async),
+// so a missing row means the owner is still launching and teardown must wait,
+// not pass (allDone over an empty member slice would read as done). Pure.
+func cleanupPending(wts []worktreeMeta, members []Member) []string {
+	status := make(map[string]string, len(members))
+	for _, m := range members {
+		status[m.Role] = m.Status
+	}
+	var pending []string
+	for _, w := range wts {
+		if st, ok := status[w.role]; !ok {
+			pending = append(pending, w.role+"(no roster row)")
+		} else if st != "done" {
+			pending = append(pending, w.role+"("+st+")")
+		}
+	}
+	return pending
+}
+
+// orphanOwners lists worktree roles with no roster row — recorded by cmdAdd
+// before the fren joined. For a whole-run cleanup the done-gate is allDone over
+// the roster (every fren done), but allDone can't see a worktree whose owner
+// never joined; orphanOwners adds those so an un-joined fren's worktree gates
+// teardown rather than being swept. Disjoint from allDone's pending list (that
+// one is about members that exist; this is about worktrees whose role does
+// not). Pure.
+func orphanOwners(wts []worktreeMeta, members []Member) []string {
+	have := make(map[string]bool, len(members))
+	for _, m := range members {
+		have[m.Role] = true
+	}
+	var out []string
+	for _, w := range wts {
+		if !have[w.role] {
+			out = append(out, w.role+"(no roster row)")
+		}
+	}
+	return out
+}
+
 // cmdCleanup removes the run's fren worktrees without ever silently destroying
 // live or unfinished work. Two independent guards:
 //
-//	done-gate   : without --force, every fren must be `done`. --force skips the
-//	              gate but only together with --yes (the explicit confirmation).
+//	done-gate   : every fren must be `done`, else cleanup removes nothing and
+//	              lists who is still in flight. --force --yes skips this gate
+//	              (--force the explicit intent, --yes the confirmation).
 //	work-safety : absolute — a worktree with uncommitted or unpushed work is
-//	              always kept and reported, never removed. (Use `frens rm` to
-//	              throw a whole run away.)
+//	              always kept and reported, never removed, not even under
+//	              --force --yes. (Throwing a whole run away is `frens rm`.)
+//
+// The two flags are independent: --yes only matters to the done-gate, while
+// --force also deletes the local branch of each removed worktree (safe: a
+// removed worktree is clean+pushed, so its commits survive on the remote). So
+// when every fren is already done, `cleanup --force` just reclaims branches too
+// and --yes is irrelevant.
+//
+// --role NAME scopes both the worktree set and the done-gate to one fren, for
+// incremental per-owner reclaim instead of one all-or-nothing sweep.
 //
 // Before touching anything it prints the plan: the panes whose cwd it will
 // remove, and the worktrees it is keeping with the reason each would lose work.
 func cmdCleanup(args []string) {
 	_, fl := parse(args, "force", "yes")
-	mustFlags(fl, "run", "force", "yes")
+	mustFlags(fl, "run", "force", "yes", "role")
 	r := loadRun(fl["run"])
 	force := fl["force"] == "true"
 	yes := fl["yes"] == "true"
+	role := fl["role"]
 
 	wts := readWorktrees(r)
 	if len(wts) == 0 {
@@ -242,18 +298,49 @@ func cmdCleanup(args []string) {
 		return
 	}
 
-	// Guard 1: the done-gate.
+	// Guard 1: the done-gate, keyed on the worktrees being removed (so an owner
+	// with no roster row yet — recorded by cmdAdd before its async join — counts
+	// as pending, not as done). --role scopes the worktree set, and therefore the
+	// gate, to one fren: a run is freed incrementally as each owner finishes
+	// rather than in one blind sweep.
 	members := loadRoster(r)
-	done, pending := allDone(members)
-	if !done {
+	if role != "" {
+		var one []worktreeMeta
+		for _, m := range wts {
+			if m.role == role {
+				one = append(one, m)
+			}
+		}
+		if len(one) == 0 {
+			fmt.Printf("no worktree recorded for role %q in run %s\n", role, r.Run)
+			return
+		}
+		wts = one
+	}
+	roleArg := ""
+	if role != "" {
+		roleArg = " --role " + role
+	}
+	var pending []string
+	if role != "" {
+		// Scoped reclaim: gate only on this fren's worktree owner (a no-row owner
+		// is counted in-flight so the add→join window can't drop a fresh checkout).
+		pending = cleanupPending(wts, members)
+	} else {
+		// Whole run: every fren must be done, and no worktree may have an owner
+		// that never joined the roster.
+		_, pending = allDone(members)
+		pending = append(pending, orphanOwners(wts, members)...)
+	}
+	if len(pending) > 0 {
 		if !force {
 			fmt.Printf("refusing to clean up: %d fren(s) not done: %s\n", len(pending), strings.Join(pending, ", "))
-			fmt.Printf("wait for them to finish, or force past the gate:  frens cleanup --run %s --force --yes\n", r.Run)
+			fmt.Printf("wait for them to finish, or force past the gate:  frens cleanup --run %s%s --force --yes\n", r.Run, roleArg)
 			return
 		}
 		if !yes {
 			fmt.Printf("--force would clean up with %d fren(s) still not done: %s\n", len(pending), strings.Join(pending, ", "))
-			fmt.Printf("re-run with --yes to confirm:  frens cleanup --run %s --force --yes\n", r.Run)
+			fmt.Printf("re-run with --yes to confirm:  frens cleanup --run %s%s --force --yes\n", r.Run, roleArg)
 			return
 		}
 		fmt.Printf("--force --yes: proceeding past the done-gate (%d not done: %s)\n", len(pending), strings.Join(pending, ", "))
