@@ -197,6 +197,45 @@ func TestPlanLiveMutatesNothing(t *testing.T) {
 	}
 }
 
+func TestDriveDefersOnRetarget(t *testing.T) {
+	// Listed with the base matching, then retargeted off base before drivePR read it.
+	w := world1(&fakePR{number: 1, headRef: "f", headSHA: "h1", baseRef: "feature-x", merge: "CLEAN", check: CheckSuccess, upToDate: true})
+	oc, err := driveProc(w, 0, time.Minute, time.Millisecond).drivePR(prInput{Number: 1, HeadRefName: "f"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oc != outcomeDeferred {
+		t.Fatalf("outcome = %v, want deferred", oc)
+	}
+	if w.hasCall("gh pr merge") {
+		t.Error("a retargeted PR must never merge")
+	}
+	if len(w.skipped) != 0 {
+		t.Errorf("a retarget must NOT de-label the PR; skipped=%v", w.skipped)
+	}
+}
+
+func TestDrainSkipsDeferredAndMergesRest(t *testing.T) {
+	// PR 1 (older) was retargeted off base; PR 2 is a clean, green PR on base.
+	w := &fakeWorld{base: "main", baseSHA: "base1", checkName: "ci", prs: []*fakePR{
+		{number: 1, headRef: "a", headSHA: "h1", createdAt: "2026-12-07T09:00:00Z", baseRef: "dev", merge: "CLEAN", check: CheckSuccess, upToDate: true},
+		{number: 2, headRef: "b", headSHA: "h2", createdAt: "2026-12-07T10:00:00Z", merge: "CLEAN", check: CheckSuccess, upToDate: true},
+	}}
+	n, err := driveProc(w, 0, time.Minute, time.Millisecond).drain()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("merged = %d, want 1 (the retargeted PR is deferred, not merged)", n)
+	}
+	if len(w.merged) != 1 || w.merged[0] != 2 {
+		t.Errorf("expected only PR 2 merged, got %v", w.merged)
+	}
+	if len(w.skipped) != 0 {
+		t.Errorf("the deferred PR must keep its label; skipped=%v", w.skipped)
+	}
+}
+
 func TestDrainMergesAllReady(t *testing.T) {
 	w := &fakeWorld{base: "main", baseSHA: "base1", checkName: "ci", prs: []*fakePR{
 		{number: 1, headRef: "a", headSHA: "h1", createdAt: "2026-12-07T09:00:00Z", merge: "CLEAN", check: CheckSuccess, upToDate: true},

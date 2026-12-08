@@ -79,12 +79,15 @@ func TestReadState(t *testing.T) {
 	w := &fakeWorld{base: "main", baseSHA: "base1", checkName: "ci"}
 	pr := &fakePR{number: 7, headRef: "feat", headSHA: "head1", merge: "CLEAN", check: CheckSuccess, upToDate: true}
 	w.prs = []*fakePR{pr}
-	st, sha, err := newProc(w).readState(prInput{Number: 7, HeadRefName: "feat"})
+	st, sha, baseRef, err := newProc(w).readState(prInput{Number: 7, HeadRefName: "feat"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sha != "head1" {
 		t.Errorf("headSHA = %q, want head1", sha)
+	}
+	if baseRef != "main" {
+		t.Errorf("baseRef = %q, want main", baseRef)
 	}
 	want := State{Check: CheckSuccess, UpToDate: true, Mergeable: MergeClean}
 	if st != want {
@@ -96,7 +99,7 @@ func TestReadStateBehind(t *testing.T) {
 	w := &fakeWorld{base: "main", baseSHA: "base1", checkName: "ci"}
 	pr := &fakePR{number: 7, headRef: "feat", headSHA: "head1", merge: "BEHIND", check: CheckSuccess, upToDate: false}
 	w.prs = []*fakePR{pr}
-	st, _, err := newProc(w).readState(prInput{Number: 7, HeadRefName: "feat"})
+	st, _, _, err := newProc(w).readState(prInput{Number: 7, HeadRefName: "feat"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +108,21 @@ func TestReadStateBehind(t *testing.T) {
 	}
 	if st.Mergeable != MergeClean {
 		t.Errorf("BEHIND should map to Clean mergeable, got %v", st.Mergeable)
+	}
+}
+
+func TestReadyPRsFiltersBase(t *testing.T) {
+	w := &fakeWorld{base: "main", baseSHA: "base1", checkName: "ci"}
+	w.prs = []*fakePR{{number: 5, createdAt: "2026-12-07T09:00:00Z", headRef: "f", headSHA: "h"}}
+	prs, err := newProc(w).readyPRs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prs) != 1 || prs[0].Number != 5 {
+		t.Fatalf("expected the one ready PR, got %v", prs)
+	}
+	if !w.hasCall("gh pr list --base main") {
+		t.Errorf("readyPRs must filter selection by base; calls: %v", w.calls)
 	}
 }
 
