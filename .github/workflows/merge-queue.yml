@@ -77,12 +77,16 @@ jobs:
       # Pin the checkout to the trusted base ref so the processor code comes from the base,
       # never from a PR. Combined with the base-only trigger set above, neither PR-controlled
       # code nor a PR-controlled workflow definition runs while the queue token is in scope.
+      # Gated on HAS_TOKEN so an unarmed repo's scheduled ticks early-exit to the inactive
+      # notice below without a checkout or a Go toolchain install (the armed path is unchanged).
       - uses: actions/checkout@v4
+        if: ${{ env.HAS_TOKEN == 'true' }}
         with:
           ref: ${{ env.BASE }}
           fetch-depth: 0
 
       - uses: actions/setup-go@v5
+        if: ${{ env.HAS_TOKEN == 'true' }}
         with:
           go-version: "1.27"
           cache: false
