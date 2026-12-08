@@ -177,7 +177,7 @@ func (p *processor) drivePR(pr prInput) (outcome, error) {
 				// diagnostic hint only, never the authority.
 				mergeRefusals++
 				if mergeRefusals > maxMergeRefusals {
-					return 0, fmt.Errorf("pr #%d: merge refused but state still indicates mergeable after %d attempts: %w", pr.Number, maxMergeRefusals, err)
+					return 0, fmt.Errorf("pr #%d: merge refused %d times in a row while state still indicated mergeable; giving up: %w", pr.Number, mergeRefusals, err)
 				}
 				hint := ""
 				if isReconverge(err) {
