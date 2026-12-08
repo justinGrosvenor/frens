@@ -18,7 +18,7 @@ trap 'exit 1' HUP INT TERM
   cd "$src"
   version=
   if [ -e .git ]; then
-    version=$(git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --always --dirty)
+    version=$(git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --always --dirty) || version=
   fi
   go build -ldflags="-X main.version=$version" -o "$stage" .
 )
