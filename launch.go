@@ -318,6 +318,16 @@ func seedClaudeTrustAt(cwd, configDir string) {
 	_ = os.Rename(tmp, path)
 }
 
+// splitDirFor picks the default split direction for the nth fren added (0-based),
+// alternating vertical (right) and horizontal (below) so the team's panes tile
+// into a grid rather than a single row of shrinking slivers.
+func splitDirFor(n int) string {
+	if n%2 == 1 {
+		return "below"
+	}
+	return "right"
+}
+
 func cmdAdd(args []string) {
 	pos, fl := parse(args, "worktree")
 	mustFlags(fl, "harness", "approvals", "brief", "cwd", "split", "ratio", "run", "account", "model", "host", "worktree")
@@ -424,10 +434,14 @@ func cmdAdd(args []string) {
 	}
 
 	anchor := r.ChannelBlock
-	dir := "right"
 	if r.LastBlock != "" {
 		anchor = r.LastBlock
 	}
+	// By default, alternate the split axis per fren (right, below, right, …) so
+	// the team's panes tile into a grid instead of a row of ever-thinner slivers.
+	// r.Splits counts frens already added on this host; it is persisted, so an
+	// async join can't skew the count. An explicit --split overrides.
+	dir := splitDirFor(r.Splits)
 	if fl["split"] != "" {
 		d, ok := forkDirs[strings.ToLower(fl["split"])]
 		if !ok {
@@ -455,6 +469,7 @@ func cmdAdd(args []string) {
 	block := firstBlock(o, "fren pane")
 	if host == "" {
 		r.LastBlock = block
+		r.Splits++
 		saveRun(r)
 	}
 
