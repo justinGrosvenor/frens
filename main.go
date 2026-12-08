@@ -420,6 +420,16 @@ func cmdEnd(args []string) {
 	_, fl := parse(args)
 	mustFlags(fl, "run")
 	r := loadRun(fl["run"])
+	// end keeps state for review, so it keeps fren worktrees (and their branches)
+	// rather than destroying possibly-unmerged work — but it names them and the
+	// command to remove them, so they're never a silent orphan.
+	if wts := readWorktrees(r); len(wts) > 0 {
+		fmt.Printf("kept %d fren worktree(s), branches intact for review:\n", len(wts))
+		for _, m := range wts {
+			fmt.Printf("  %s  %s  (branch %s)\n", m.role, m.path, m.branch)
+		}
+		fmt.Printf("remove them:  frens cleanup --run %s --force   (or frens rm %s)\n", r.Run, r.Run)
+	}
 	if r.Window != "" {
 		rexOut("window", "close", r.Window)
 	}
@@ -443,8 +453,15 @@ func cmdRm(args []string) {
 		die("no such run %q", id)
 	}
 	var r Run
-	if json.Unmarshal(b, &r) == nil && r.Window != "" {
-		_ = exec.Command("rex", "window", "close", r.Window).Run() // best effort
+	if json.Unmarshal(b, &r) == nil {
+		// The run is being discarded, so force-remove its worktrees (and delete
+		// their branches) before the run dir — the records live there.
+		for _, l := range cleanupRunWorktrees(r, true) {
+			fmt.Println(l)
+		}
+		if r.Window != "" {
+			_ = exec.Command("rex", "window", "close", r.Window).Run() // best effort
+		}
 	}
 	if err := os.RemoveAll(d); err != nil {
 		die("rm run: %v", err)
@@ -599,7 +616,7 @@ func cmdGet(args []string) {
 var usage = map[string]string{
 	"fork":    "frens fork <left|right|up|down> [prompt...]",
 	"init":    "frens init \"<goal>\" [--name NAME] [--cwd DIR]",
-	"add":     "frens add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief TEXT] [--cwd DIR] [--split left|right|up|down] [--ratio N] [--account ID] [--model ID] [--host HOST] [--run ID]",
+	"add":     "frens add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief TEXT] [--worktree] [--cwd DIR] [--split left|right|up|down] [--ratio N] [--account ID] [--model ID] [--host HOST] [--run ID]",
 	"say":     "frens say <role|all|lead> <message...> [--from WHO] [--run ID]   (quote the message)",
 	"done":    "frens done <summary...> [--run ID]",
 	"blocked": "frens blocked [why...] [--run ID]   (raise your hand: set status to blocked + notify lead)",
@@ -613,12 +630,13 @@ var usage = map[string]string{
 	"log":     "frens log [--tail N] [--run ID]",
 	"channel": "frens channel [--run ID]   (coloured channel view; dev-console)",
 	"roster":  "frens roster [--run ID]",
+	"cleanup": "frens cleanup [--force] [--run ID]   (remove the run's fren worktrees; --force discards dirty + deletes branches)",
 	"end":     "frens end [--run ID]",
 	"rm":      "frens rm <run-id>",
 	"runs":    "frens runs",
 }
 
-var order = []string{"fork", "init", "add", "say", "done", "blocked", "working", "note", "recall", "put", "get", "log", "channel", "roster", "inbox", "wait", "end", "rm", "runs"}
+var order = []string{"fork", "init", "add", "say", "done", "blocked", "working", "note", "recall", "put", "get", "log", "channel", "roster", "inbox", "wait", "cleanup", "end", "rm", "runs"}
 
 func printAllUsage() {
 	fmt.Println("frens — agent teams for Rex")
@@ -688,6 +706,8 @@ func main() {
 		cmdChannel(args)
 	case "roster":
 		cmdRoster(args)
+	case "cleanup":
+		cmdCleanup(args)
 	case "inbox":
 		cmdInbox(args)
 	case "wait":
