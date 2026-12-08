@@ -623,6 +623,9 @@ var usage = map[string]string{
 	"working": "frens working [--run ID]   (clear a blocked status back to working)",
 	"inbox":   "frens inbox [--who ROLE] [--peek] [--run ID]   (your unread escalations/dones/blockers; default lead)",
 	"wait":    "frens wait [--for done,lead,blocked|any] [--timeout SEC] [--run ID]   (block until a matching event)",
+	"gate":    "frens gate <name> [--schema|--rebuild] [--timeout SEC] [--run ID]   (pause at a checkpoint until the PM releases you)",
+	"release": "frens release <role> [name] [--run ID]   (PM: clear a fren's gate so it proceeds)",
+	"rebuild": "frens rebuild <role> <directive...> [--run ID]   (PM: send a rebuild-from-here directive to a gated fren)",
 	"note":    "frens note <key> <value...> [--run ID]   (key matches [A-Za-z0-9_-])",
 	"recall":  "frens recall [key] [--run ID]",
 	"put":     "frens put [file] [--run ID]   (reads stdin when no file given)",
@@ -636,7 +639,7 @@ var usage = map[string]string{
 	"runs":    "frens runs",
 }
 
-var order = []string{"fork", "init", "add", "say", "done", "blocked", "working", "note", "recall", "put", "get", "log", "channel", "roster", "inbox", "wait", "cleanup", "end", "rm", "runs"}
+var order = []string{"fork", "init", "add", "say", "done", "blocked", "working", "note", "recall", "put", "get", "log", "channel", "roster", "inbox", "wait", "gate", "release", "rebuild", "cleanup", "end", "rm", "runs"}
 
 func printAllUsage() {
 	fmt.Println("frens — agent teams for Rex")
@@ -712,6 +715,12 @@ func main() {
 		cmdInbox(args)
 	case "wait":
 		cmdWait(args)
+	case "gate":
+		cmdGate(args)
+	case "release":
+		cmdRelease(args)
+	case "rebuild":
+		cmdRebuild(args)
 	case "end":
 		cmdEnd(args)
 	case "rm":

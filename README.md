@@ -60,6 +60,9 @@ frens blocked "waiting on the schema decision"   # a fren raises its hand (roste
 frens working                                    # clear a blocked status back to working
 frens inbox                                      # PM: unread escalations / dones / blockers (default: lead)
 frens wait --for done,lead,blocked               # PM: block until an event needs you (--timeout SEC)
+frens gate schema-check --schema                 # a fren pauses at a checkpoint until the PM signs off
+frens release gates schema-check                 # PM: clear a fren's gate so it proceeds
+frens rebuild gates "redo from the parser up"    # PM: send a rebuild-from-here directive to a gated fren
 frens cleanup --force                            # remove the run's fren worktrees + branches
 frens end                                        # close the team tab (keeps the log + worktrees)
 frens runs                                       # list runs (current marked *); frens rm <id> deletes one
@@ -126,6 +129,32 @@ Three commands keep that from meaning "poll and hope":
 - `frens wait --for done,lead,blocked [--timeout SEC]` blocks until a matching
   event lands on the channel, then prints it and exits (exit 3 on timeout) — the
   PM's poll loop as a single awaitable call. `--for any` matches any new line.
+
+### PM gates
+
+A gate is the raise-hand taken one step further: where `blocked` means "I'm
+stuck", a gate means "I'm deliberately parked at this checkpoint and I will not
+move until you clear me." It's how a fren pauses for PM sign-off — a schema
+review, a rebuild decision, any "stop and look before I go on" point.
+
+- `frens gate <name> [--schema|--rebuild] [--timeout SEC]` — the calling fren
+  pauses. It sets its roster status to `gated:<name>` (through the same hub status
+  path as `blocked`), pings the lead's inbox, and then **blocks** — polling its
+  gate record the way `frens wait` polls the channel — until the PM releases it
+  (or the timeout fires, exit 3). `--schema` / `--rebuild` tag the checkpoint as a
+  hint the PM sees in the ping.
+- `frens release <role> [name]` — the PM clears that fren's gate so it proceeds.
+  The optional `name` guards against releasing the wrong checkpoint.
+- `frens rebuild <role> <directive...>` — the PM clears the gate **and** hands the
+  fren a rebuild-from-here directive, delivered to its pane and recorded on the
+  channel; the fren's blocking `gate` call prints the directive as it resumes.
+
+The gate ping is phrased so the PM catches it today with the existing matchers —
+`frens wait --for blocked` (and `--for lead`) both fire on a gate — and it shows
+up in `frens inbox` like any other escalation. The gate record itself is a small
+per-role file in the run dir (`~/.frens/<run>/gates/<role>.gate`); like the
+payload spool it's written directly by the client, never through the hub, since
+the fren creates it and only the PM mutates it afterwards.
 
 ## Worked example
 
