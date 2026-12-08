@@ -26,8 +26,8 @@ go install github.com/justinGrosvenor/frens@latest
 ```
 
 Add Go's binary directory to your PATH (`GOBIN`, or `$(go env GOPATH)/bin`
-by default). To install the same version into `~/.local/bin`, run
-`./install.sh` from a checkout. Set `PREFIX` to choose another directory.
+by default). The repository's `./install.sh` also fetches `@latest` and
+installs it into `~/.local/bin`. Set `PREFIX` to choose another directory.
 The script stages the binary, ad-hoc signs it on macOS, and atomically
 replaces the executable so running hubs can finish using their original copy.
 
