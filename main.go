@@ -436,9 +436,26 @@ func cmdDone(args []string) {
 // ---- end / rm / runs ------------------------------------------------------
 
 func cmdEnd(args []string) {
-	_, fl := parse(args)
-	mustFlags(fl, "run")
+	_, fl := parse(args, "force")
+	mustFlags(fl, "run", "force")
 	r := loadRun(fl["run"])
+	// Run-close collects final acks before teardown: a fren's `frens done` is its
+	// final ack, so end waits for every fren to be `done` before closing the tab.
+	// --force closes with acks still pending (end is non-destructive — it keeps
+	// worktrees — but the gate stops a tab being closed out from under a fren
+	// still mid-slice).
+	members := loadRoster(r)
+	if done, pending := allDone(members); !done && fl["force"] != "true" {
+		fmt.Printf("run-close is waiting on final acks from %d fren(s): %s\n", len(pending), strings.Join(pending, ", "))
+		fmt.Printf("each should run `frens done \"<summary>\"` when its slice is in; or close anyway:  frens end --run %s --force\n", r.Run)
+		return
+	}
+	if len(members) > 0 {
+		fmt.Printf("final acks (%d fren(s)):\n", len(members))
+		for _, m := range members {
+			fmt.Printf("  %s  %s\n", m.Role, m.Status)
+		}
+	}
 	// end keeps state for review, so it keeps fren worktrees (and their branches)
 	// rather than destroying possibly-unmerged work — but it names them and the
 	// command to remove them, so they're never a silent orphan.
@@ -653,8 +670,8 @@ var usage = map[string]string{
 	"log":     "frens log [--tail N] [--run ID]",
 	"channel": "frens channel [--tail N] [--run ID]   (coloured channel view; dev-console)",
 	"roster":  "frens roster [--run ID]",
-	"cleanup": "frens cleanup [--run ID] [--force --yes]   (remove finished frens' worktrees; always keeps uncommitted/unpushed work; --force --yes skips the all-done gate)",
-	"end":     "frens end [--run ID]",
+	"cleanup": "frens cleanup [--run ID] [--role NAME] [--force] [--yes]   (remove finished frens' worktrees, always keeping uncommitted/unpushed work; --role reclaims one fren; --force also deletes removed worktrees' local branches; --force --yes skips the all-done gate)",
+	"end":     "frens end [--run ID] [--force]   (collect final acks, then close the team tab; --force closes with acks still pending)",
 	"rm":      "frens rm <run-id>",
 	"runs":    "frens runs",
 }
