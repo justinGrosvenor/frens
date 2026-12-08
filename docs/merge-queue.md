@@ -125,53 +125,32 @@ a green check against a stale base is never acted on.
 
 - List ready PRs oldest-first:
   `gh pr list --label <label> --state open --json number,createdAt,headRefName,headRefOid --jq 'sort_by(.createdAt)'`
-- Build State for one PR: read the head commit, whether head contains the base tip (git
-  merge-base, or mergeStateStatus BEHIND), conflict/blocked status (mergeStateStatus DIRTY /
-  BLOCKED), and the required check conclusion for that exact head commit (`gh pr checks` or
-  `gh api` for the check-runs on the head SHA).
-- UpdateBranch: `gh pr update-branch <n>` (merges base into the PR head; no force-push, so
-  branch protection is satisfied and the merge topology is preserved).
-- WaitCheck: poll the required check for the exact head commit until it concludes or the
-  timeout fires. Set the timeout GENEROUSLY above the repo's max CI duration so a slow but
-  green check is not evicted. A check that never concludes is a Skip (see outcome mapping),
-  never a merge.
-- ReRequestCheck: re-run the required check for the current head commit (for example
-  `gh run rerun --failed`, or `gh api` to re-dispatch), bump Attempts, then WaitCheck again.
-- Merge: `gh pr merge <n> --merge --delete-branch --match-head-commit <head>`. `--merge` keeps
-  the combined topology (no squash). `--match-head-commit <head>` pins the merge to the exact
-  commit observed green, so a push that lands between observe-green and merge aborts the merge
-  instead of landing an untested commit.
-- Skip: `gh pr edit <n> --remove-label <label>` then `gh pr comment <n> --body "<reason>"`.
+- Read the head, merge state and check rollup with `gh pr view`. Use
+  `git merge-base` to determine whether the head contains the fetched base tip.
+- For a branch behind the base, `gh pr update-branch <n>` merges its target
+  branch into the PR branch. Poll the named check on the updated head. Set
+  the timeout above the longest CI run you intend to wait for.
+- With retries enabled, find an Actions run on the head with `gh run list`
+  and request `gh run rerun <run-id> --failed`. The implementation selects
+  the most recent run returned for that commit. Leave retries at zero if
+  several workflows run on the commit and a rerun must target a specific one.
+- Merge using `gh pr merge <n> --merge --delete-branch --match-head-commit <head>`.
+  GitHub checks the expected PR head when accepting the merge.
+- To remove a candidate, run `gh pr edit <n> --remove-label <label>` and
+  `gh pr comment <n> --body "<reason>"`.
 
-The loop: pick the oldest ready PR, re-read its state FRESH, decide, execute, repeat until the
-queue is drained. State is re-read immediately before every action, the merge most of all:
-after the check goes green the shell re-reads and merges only if the decision is still Merge,
-pinning `--match-head-commit` to the fresh head commit. That re-read is a cheap early-out that
-skips a doomed merge when the base moved; the actual base-move guarantee is prerequisite 1, not
-the re-read.
+## When a PR stays in the queue
 
-## Outcome mapping (do not collapse these)
+On a failed check with no retries left, a conflict, a blocked merge state,
+or a check timeout, the processor removes the label and comments on the PR.
+It then looks for the next ready PR.
 
-Removing a PR from the queue (de-labeling) must happen ONLY when the PR itself is at fault.
-Three outcomes stay distinct:
-
-- WaitCheck timeout, Conflict, Blocked, or a concluded Failure past the retry budget -> SKIP:
-  remove the label and comment. The PR leaves the queue until a human re-labels it.
-- The re-confirm early-out finds the branch behind base, or (with strict up-to-date on) GitHub
-  refuses the merge as behind -> RE-CONVERGE: keep the label, update, re-test. Never de-label.
-- The `--match-head-commit` pin aborts the merge because the PR head moved -> RE-CONVERGE: keep
-  the label, re-read the new head, re-test. Never de-label.
-
-A behind base or a moved head is transient and not the PR's fault, so those never route through
-Skip.
-
-Recommended port shape: decide RE-CONVERGE vs SKIP from state, not from the merge error's text.
-On any merge refusal, re-read fresh state and re-run the decision. If it has moved off Merge
-(base moved -> UpdateBranch, head moved -> WaitCheck, now Blocked or Conflict -> Skip), that is
-the re-converge, decided structurally. If the decision still says Merge yet the merge was
-refused, that is the genuinely unexpected case: bounded-retry a few times, then surface. Matching
-`gh` stderr strings is at most a log hint, never the authority, because that wording varies
-across `gh` versions, shells, and locales.
+If the branch falls behind, the processor updates and checks it again. If
+GitHub refuses the merge, the Go shell inspects the error. For recognized
+messages about a moved head or base it keeps the label and reads fresh
+state. An unrecognized error stops the run for inspection. When porting,
+preserve the distinction between a transient merge refusal and a check
+failure. [Processor loop](../cmd/mergequeue/drive.go)
 
 ## What the check covers
 
@@ -191,14 +170,13 @@ a separate timeout. To return a corrected PR to the queue, re-add its label.
 
 ## Plan vs execute (no accidental merges)
 
-The CLI mutates nothing unless you pass `--execute`. Three modes:
+The processor changes GitHub pull requests only in execute mode.
 
-- Offline plan: `--state-file <f>` reads a JSON fixture (no network) and prints, per ready PR,
-  the decided action and the exact command it would run. Deterministic; used by the port's own
-  tests and as a network-free proof.
+- Offline plan: `--state-file <f>` reads a JSON fixture (no network) and prints the
+  planned actions.
 - Live plan (default): with no `--state-file` and no `--execute`, it reads live state through
-  `gh` and `git` and prints the same plan, still mutating nothing.
-- Execute: `--execute` performs the actions. This is the only mode that writes.
+  `gh` and `git` and prints a plan. The fetch updates local Git refs.
+- Execute: `--execute` performs the actions. The run can update branches, remove queue labels, comment on PRs, and merge.
 
 `--state-file` and `--execute` are mutually exclusive (the fixture is an offline plan source).
 Run a plan before enabling the queue to confirm the decisions and the wiring.
