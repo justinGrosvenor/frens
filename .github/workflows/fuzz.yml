@@ -1,0 +1,46 @@
+name: Fuzz
+
+# Exploratory fuzzing, deliberately OFF the PR path: the seed corpus already runs
+# in the `ci` job on every PR (deterministic), while real `-fuzz` exploration is
+# nondeterministic and shouldn't gate a merge. This runs on a weekly schedule and
+# on demand; a crash fails the run (and uploads the reproducer) to alert, not block.
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: "per-target fuzz duration (e.g. 90s, 5m)"
+        default: "90s"
+  schedule:
+    - cron: "17 9 * * 1" # Mondays 09:17 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [FuzzB64RoundTrip, FuzzChunkRoundTrip, FuzzParse, FuzzDrainLine]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - name: fuzz ${{ matrix.target }}
+        run: |
+          go test -run '^$' -fuzz="^${{ matrix.target }}$" \
+            -fuzztime="${{ github.event.inputs.fuzztime || '90s' }}" .
+
+      - name: upload crash reproducer
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: testdata/fuzz/${{ matrix.target }}/
+          if-no-files-found: ignore
