@@ -140,6 +140,13 @@ func parseGate(data string) (GateRecord, error) {
 // can never drift apart on what "released" means.
 func stillGated(g GateRecord) bool { return !g.Released }
 
+// gateTimeoutNote is the reason recorded when a gate is abandoned on timeout: it
+// both clears the gated status (the fren goes to `blocked`) and tells the PM the
+// checkpoint went unanswered. Pure, so the "timed out" wording is pinned by test.
+func gateTimeoutNote(name string, timeout time.Duration) string {
+	return fmt.Sprintf("gate %q timed out after %s with no PM release", name, timeout)
+}
+
 // gatePingLine is the one-line escalation the PM sees in `frens inbox` and on the
 // channel. It MUST contain the substring "is blocked" so attention.go's existing
 // `blocked` matcher catches a gate via `frens wait --for blocked` with no change
@@ -154,11 +161,40 @@ func gatePingLine(g GateRecord) string {
 func gatesDir(r Run) string              { return filepath.Join(runDir(r.Run), "gates") }
 func gatePath(r Run, role string) string { return filepath.Join(gatesDir(r), role+".gate") }
 
+// writeGate persists a record atomically: it writes a temp file in the same dir
+// and renames it over the final path. The rename is atomic on one filesystem, so
+// a fren polling the record in waitForRelease never observes a half-written file
+// (which would otherwise parse as a truncated record and be skipped — or worse,
+// read as not-yet-released mid-rewrite). The temp name is distinct from the
+// `<role>.gate` readGate looks for, so a leftover temp from a crash is ignored.
 func writeGate(r Run, g GateRecord) error {
 	if err := os.MkdirAll(gatesDir(r), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(gatePath(r, g.Role), []byte(formatGate(g)), 0o644)
+	tmp, err := os.CreateTemp(gatesDir(r), g.Role+".gate.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.WriteString(formatGate(g)); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	// CreateTemp makes the file 0600; match the run dir's other 0644 state.
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, gatePath(r, g.Role)); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // readGate loads a role's current gate record, or (zero, false) if none exists or
@@ -247,7 +283,12 @@ func cmdGate(args []string) {
 
 	released, ok := waitForRelease(gatePath(r, me), time.Now().Add(timeout), gatePollInterval)
 	if !ok {
-		fmt.Printf("(gate %q still held after %s — no release)\n", name, timeout)
+		// The gate was never released. Clear the `gated:<name>` roster status so it
+		// does not read gated forever, and raise a hand to the PM: an unanswered
+		// gate is a stuck state, exactly what `blocked` is for (it also lands in the
+		// lead's inbox). Phrased with "timed out" so it is unmistakable in the log.
+		push(r, fmt.Sprintf("status %s blocked %s", me, b64(gateTimeoutNote(name, timeout))))
+		fmt.Printf("(gate %q still held after %s — no release; marked blocked for the PM)\n", name, timeout)
 		os.Exit(3)
 	}
 	if d := strings.TrimSpace(released.Directive); d != "" {

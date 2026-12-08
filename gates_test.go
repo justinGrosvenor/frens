@@ -61,6 +61,55 @@ func TestGatePingLineMatchesExistingWaiters(t *testing.T) {
 	}
 }
 
+func TestGateTimeoutNote(t *testing.T) {
+	note := gateTimeoutNote("schema-check", 30*time.Second)
+	for _, want := range []string{"schema-check", "timed out", "30s"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("gateTimeoutNote missing %q: %q", want, note)
+		}
+	}
+	// It must satisfy the existing `blocked` matcher once the hub records it as a
+	// blocked status ("<role> is blocked: <note>"), so a timed-out gate is still
+	// catchable by `frens wait --for blocked`.
+	if !waitMatch([]string{"blocked"}, "gates is blocked: "+note) {
+		t.Errorf("timeout note not caught by --for blocked: %q", note)
+	}
+}
+
+// writeGate must be atomic: a reader never sees a partial record, and no temp
+// file is left behind on success. We can at least assert the record reads back
+// intact, an overwrite replaces it cleanly, and the gates dir holds only the
+// single `<role>.gate` file afterwards (no stray *.tmp).
+func TestWriteGateAtomicNoTempLeftover(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	r := Run{Run: "gate-atomic"}
+	first := GateRecord{Role: "gates", Name: "schema-check", Kind: "schema", Created: "t1"}
+	if err := writeGate(r, first); err != nil {
+		t.Fatal(err)
+	}
+	second := first
+	second.Released = true
+	second.Directive = "go"
+	if err := writeGate(r, second); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := readGate(r, "gates")
+	if !ok || got != second {
+		t.Fatalf("after overwrite: ok=%v got=%+v want=%+v", ok, got, second)
+	}
+	entries, err := os.ReadDir(gatesDir(r))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 1 || names[0] != "gates.gate" {
+		t.Errorf("gates dir should hold only gates.gate, has %v", names)
+	}
+}
+
 func TestGateKind(t *testing.T) {
 	for _, tc := range []struct {
 		schema, rebuild bool
