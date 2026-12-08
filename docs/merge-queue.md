@@ -148,9 +148,14 @@ It then looks for the next ready PR.
 If the branch falls behind, the processor updates and checks it again. If
 GitHub refuses the merge, the Go shell inspects the error. For recognized
 messages about a moved head or base it keeps the label and reads fresh
-state. An unrecognized error stops the run for inspection. When porting,
-preserve the distinction between a transient merge refusal and a check
-failure. [Processor loop](../cmd/mergequeue/drive.go)
+state. An unrecognized error stops the run for inspection.
+[Processor loop](../cmd/mergequeue/drive.go)
+
+For a port, read fresh PR state after a merge refusal and run the decision
+again. A moved head needs its own check, and a branch behind the base needs
+an update. If the state still permits a merge, bound any retries and report
+the refusal. Use the error text for diagnostics. Its wording can vary with
+the GitHub CLI version or locale.
 
 ## What the check covers
 
