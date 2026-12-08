@@ -1,25 +1,27 @@
 #!/usr/bin/env sh
-# Install frens to ~/.local/bin (override with PREFIX=/somewhere).
-#
-# Stage on the destination filesystem so active hub drains can keep using
-# the old inode while new processes open the signed replacement.
+# Install from this checkout to ~/.local/bin (override with PREFIX=/somewhere).
 set -eu
 
 PREFIX="${PREFIX:-$HOME/.local/bin}"
-
 command -v go >/dev/null 2>&1 || { echo "install.sh: go is required" >&2; exit 1; }
-
+src=$(CDPATH= cd "$(dirname "$0")" && pwd)
 mkdir -p "$PREFIX"
 PREFIX=$(CDPATH= cd "$PREFIX" && pwd)
-stage=$(mktemp -d "$PREFIX/.frens.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
-GOBIN="$stage" go install github.com/justinGrosvenor/frens@latest
+[ ! -d "$PREFIX/frens" ] || { echo "install.sh: $PREFIX/frens is a directory" >&2; exit 1; }
 
-# Fresh inode needs its own ad-hoc signature on macOS.
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --sign - "$stage/frens" >/dev/null
+# Stage a new inode beside the target so live hubs can keep using the old one.
+stage=$(mktemp "$PREFIX/.frens.XXXXXX")
+trap 'rm -f "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+
+(cd "$src" && go build -o "$stage" .)
+# After the public flip, Go users can also run:
+# go install github.com/justinGrosvenor/frens@latest
+
+if [ "$(uname -s)" = Darwin ]; then
+  codesign --force --sign - "$stage" >/dev/null
 fi
-mv -f "$stage/frens" "$PREFIX/frens"
+mv -f "$stage" "$PREFIX/frens"
 
 echo "installed frens -> $PREFIX/frens"
 "$PREFIX/frens" -h
