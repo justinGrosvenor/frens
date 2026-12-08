@@ -18,7 +18,8 @@ decomposes the goal, staffs the slices, and coordinates — it does not build.
 
 ## Install
 
-With Go 1.23 or later, run
+Use Go 1.23 or later. If the repository is private, authenticate Git to
+GitHub and include `github.com/justinGrosvenor/frens` in `GOPRIVATE`.
 
 ```sh
 go install github.com/justinGrosvenor/frens@latest
