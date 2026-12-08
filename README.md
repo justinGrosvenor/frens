@@ -73,15 +73,17 @@ the handoffs, and GitHub enforces the repository's merge rules.
 
 One PR renames a function while another adds a caller using the old name.
 Both can pass CI on their own. This repository includes a portable GitHub
-Actions workflow for that case. The PM labels reviewed PRs for the queue. It
-processes one PR at a time, brings its branch up to date with earlier merges,
-and requires a green check on that revision before merging. A failed check
-takes the PR out of the queue so the next one can proceed.
+Actions workflow for that case. The PM adds `queue:ready` after review. The
+queue processes one PR at a time, brings its branch up to date with earlier
+merges, and requires a green check on that revision before merging. By
+default, a failed check takes the PR out of the queue so the next can proceed.
 
-To adopt the workflow, choose the base branch and required check, supply a
-token that can trigger CI, and make the queue the sole writer to the base
-branch or configure GitHub to require up-to-date PRs before merging. The workflow runs
-independently of GitHub's native merge queue. [Queue setup and porting guide](docs/merge-queue.md)
+To use it in another repository, choose the base branch and one CI check
+that covers everything you require. Give the workflow a GitHub App token or
+personal access token that can trigger CI. Make the queue the sole writer to
+the base branch or configure GitHub to require up-to-date PRs before merging.
+The workflow runs independently of GitHub's native merge queue.
+[Queue setup and porting guide](docs/merge-queue.md)
 
 ## Reference
 
