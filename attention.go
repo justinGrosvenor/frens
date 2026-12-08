@@ -97,9 +97,16 @@ func cmdInbox(args []string) {
 // comma list of done|lead|blocked|gated|any (default done,lead,blocked); --timeout is
 // seconds (default 300). On timeout it prints a note and exits 3 so a caller can
 // tell a timeout from a hit.
+//
+// --recent [SEC] opts into "recent-then-wait": before blocking, scan the tail for
+// a match stamped within the last SEC seconds (default recentDefaultWindowSec).
+// Plain `wait` keys off the file size at call time, so an event that fired in the
+// gap between it happening and wait starting is missed and the caller blocks to
+// timeout; --recent closes that race for callers that opt in (the default stays
+// new-events-only, so existing poll loops don't start re-reading past events).
 func cmdWait(args []string) {
 	_, fl := parse(args)
-	mustFlags(fl, "run", "for", "timeout")
+	mustFlags(fl, "run", "for", "timeout", "recent")
 	r := loadRun(fl["run"])
 	kinds := []string{"done", "lead", "blocked"}
 	if fl["for"] != "" {
@@ -117,6 +124,25 @@ func cmdWait(args []string) {
 	me := resolveFrom(env("FRENS_ME"), env("REX_BLOCK"), loadRoster(r))
 	path := channelPath(r)
 	off := fileSize(path) // only events after now count
+	// recent-then-wait: read the log once, scan its recent tail, and set off to
+	// its end so the tail scan and the block loop meet with no gap — an event that
+	// lands between the read and the first loop read is past off and the loop still
+	// catches it (no new lost-wakeup window). me-authored lines stay excluded.
+	if w, ok := fl["recent"]; ok {
+		windowSec := recentDefaultWindowSec
+		if n, err := strconv.Atoi(w); err == nil && n > 0 {
+			windowSec = n
+		}
+		if data, err := os.ReadFile(path); err == nil {
+			off = int64(len(data))
+			now := time.Now()
+			nowSOD := now.Hour()*3600 + now.Minute()*60 + now.Second()
+			if line, ok := recentMatch(data, kinds, me, nowSOD, windowSec); ok {
+				fmt.Println(line)
+				return
+			}
+		}
+	}
 	deadline := time.Now().Add(timeout)
 	for {
 		time.Sleep(300 * time.Millisecond)
@@ -229,4 +255,62 @@ func fileSize(p string) int64 {
 		return fi.Size()
 	}
 	return 0
+}
+
+// recentDefaultWindowSec is how far back `wait --recent` (no SEC given) looks for
+// an already-landed match. Kept small: the lost-wakeup gap it closes is the brief
+// moment between an event landing and wait starting, so a few seconds catches it
+// without reaching back into stale history a caller has already acted on.
+const recentDefaultWindowSec = 5
+
+// stampSecondsOfDay parses channel.log's "[HH:MM:SS]" record stamp into seconds
+// since midnight, or -1 when the line has no parseable stamp (so such a line is
+// never considered "recent"). Pure, like the rest of the matcher.
+func stampSecondsOfDay(line string) int {
+	if len(line) < 10 || line[0] != '[' || line[3] != ':' || line[6] != ':' || line[9] != ']' {
+		return -1
+	}
+	h, e1 := strconv.Atoi(line[1:3])
+	m, e2 := strconv.Atoi(line[4:6])
+	s, e3 := strconv.Atoi(line[7:9])
+	if e1 != nil || e2 != nil || e3 != nil || h > 23 || m > 59 || s > 59 {
+		return -1
+	}
+	return h*3600 + m*60 + s
+}
+
+// withinWindow reports whether a record stamped at stampSOD is at most windowSec
+// seconds before nowSOD, wrapping once across midnight (a stamp of 23:59:58 is
+// "2s ago" at 00:00:00). A future stamp (clock jitter) is treated as not recent.
+// stampSOD < 0 (no stamp) is never recent.
+func withinWindow(stampSOD, nowSOD, windowSec int) bool {
+	if stampSOD < 0 {
+		return false
+	}
+	diff := nowSOD - stampSOD
+	if diff < 0 {
+		diff += 86400 // stamp was before midnight, now is after
+	}
+	return diff <= windowSec
+}
+
+// recentMatch scans the whole channel.log `data` for the FIRST record (in file,
+// i.e. chronological, order) that is both within windowSec seconds of nowSOD and
+// a waitMatch for kinds on behalf of me. It is the "recent" half of
+// recent-then-wait: pure and file-free so the recency logic is unit-testable, and
+// it reuses waitMatch so me-authored lines and the tightened kind shapes carry
+// over unchanged. Returns ("", false) when nothing recent matches.
+func recentMatch(data []byte, kinds []string, me string, nowSOD, windowSec int) (string, bool) {
+	for _, line := range strings.Split(strings.TrimRight(string(data), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		if !withinWindow(stampSecondsOfDay(line), nowSOD, windowSec) {
+			continue
+		}
+		if waitMatch(kinds, line, me) {
+			return line, true
+		}
+	}
+	return "", false
 }
