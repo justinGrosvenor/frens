@@ -5,8 +5,8 @@ small `gh`-driven processor. It is INDEPENDENT of GitHub's native merge queue: i
 uses the `merge_group` event and needs no native-queue configuration, so it works on any
 plan and any repo, including personal-account repos and private repos not on Enterprise
 Cloud. It is developed in frens (a Go repo), where the decision core is exhaustively
-unit-tested and the dry-run is exercised on a committed fixture; a live queued land in frens
-is a later step. It is designed to be ported to AverCare (a TS/bun monorepo) by
+unit-tested and the offline `--state-file` plan is exercised on a committed fixture; a live
+queued land in frens is a later step. It is designed to be ported to AverCare (a TS/bun monorepo) by
 copy-translating one small pure function and reusing the same `gh` and `git` commands.
 
 The base branch and the required check name are inputs, never hardcoded, so the same
@@ -152,6 +152,14 @@ Three outcomes stay distinct:
 A behind base or a moved head is transient and not the PR's fault, so those never route through
 Skip.
 
+Recommended port shape: decide RE-CONVERGE vs SKIP from state, not from the merge error's text.
+On any merge refusal, re-read fresh state and re-run the decision. If it has moved off Merge
+(base moved -> UpdateBranch, head moved -> WaitCheck, now Blocked or Conflict -> Skip), that is
+the re-converge, decided structurally. If the decision still says Merge yet the merge was
+refused, that is the genuinely unexpected case: bounded-retry a few times, then surface. Matching
+`gh` stderr strings is at most a log hint, never the authority, because that wording varies
+across `gh` versions, shells, and locales.
+
 ## Why the base stays good (given the prerequisites)
 
 The processor always updates and tests a PR on the current base before merging, and gates the
@@ -170,23 +178,47 @@ concludes is handled by the WaitCheck timeout (a Skip), kept distinct from a con
 it only for genuinely noisy CI. A de-labeled PR re-enters the queue when a human re-adds the
 label.
 
-## Dry run
+## Plan vs execute (no accidental merges)
 
-`--dry-run` prints, per ready PR, the decided action and the exact command it would run,
-mutating nothing. State comes from live read-only reads, or from a `--state-file` JSON fixture
-for a deterministic, network-free proof (and for the port's own tests). Run it before enabling
-the queue to confirm the decisions and the wiring.
+The CLI mutates nothing unless you pass `--execute`. Three modes:
+
+- Offline plan: `--state-file <f>` reads a JSON fixture (no network) and prints, per ready PR,
+  the decided action and the exact command it would run. Deterministic; used by the port's own
+  tests and as a network-free proof.
+- Live plan (default): with no `--state-file` and no `--execute`, it reads live state through
+  `gh` and `git` and prints the same plan, still mutating nothing.
+- Execute: `--execute` performs the actions. This is the only mode that writes.
+
+`--state-file` and `--execute` are mutually exclusive (the fixture is an offline plan source).
+Run a plan before enabling the queue to confirm the decisions and the wiring.
 
 ## The workflow
 
-A single workflow (for example `.github/workflows/merge-queue.yml`) with:
+`.github/workflows/merge-queue.yml` runs the processor on:
 
+- `pull_request: types: [labeled]`, `push` to the base branch, a `schedule` cron (every
+  ~15 minutes, a safety net), and `workflow_dispatch`. It does NOT use `pull_request_target`.
 - `concurrency: { group: merge-queue, cancel-in-progress: false }` so at most one processor
   runs for the whole repo, and a running land is never interrupted.
-- Triggers: `pull_request: types: [labeled]`, `push` to the base branch, a `schedule` cron
-  (every ~15 minutes, a safety net), and `workflow_dispatch`.
-- A checkout of the trusted base ref only (never the PR head), running the processor with the
-  queue token in scope (prerequisite 2).
+
+Two boundaries matter:
+
+- CHECKOUT REF PINNED TO BASE (the security boundary of prerequisite 2). `actions/checkout`
+  passes `ref: <base>` on every trigger. This is not optional: on the `pull_request: [labeled]`
+  trigger the DEFAULT checkout ref is the PR MERGE ref, i.e. PR-controlled code, and running
+  that while the queue token is in scope would hand a malicious PR merge and label privileges.
+  Pinning to the base keeps only base-committed processor code running with the token. PR code
+  is exercised solely by the ordinary CI workflow, which does not carry the queue token. On a
+  public repo a fork PR's labeled event gets no secret anyway, so fork PRs are inert by
+  construction.
+- TOKEN SCOPE. The queue token is referenced from a secret (`MERGE_QUEUE_TOKEN`), is in scope
+  only in this job, and the default `GITHUB_TOKEN` stays `contents: read`.
+
+Safe on merge: landing the workflow does not start merging. It runs in PLAN mode (reads, prints,
+no mutation) unless BOTH the `MERGE_QUEUE_TOKEN` secret is set AND the `MERGE_QUEUE_EXECUTE`
+repository variable is `true` (or a manual dispatch sets the `execute` input). With no token the
+job is inert and just prints a notice. Enable execution only after observing the plan. The
+`--timeout` is set well above the longest CI run so a slow but healthy check is not skipped.
 
 Because the processor is idempotent and reads live state on every pass, it does not matter if
 triggers are coalesced or a pending run is superseded; at least one run fires after the last

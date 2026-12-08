@@ -1,0 +1,91 @@
+name: Merge queue
+
+# Portable, serialized merge queue. Independent of GitHub's native merge queue (no
+# merge_group event, no native-queue config). See docs/merge-queue.md for the full
+# contract and the required prerequisites.
+#
+# SAFE ON MERGE: landing this workflow does NOT start merging anything. It runs in
+# PLAN mode (reads state, prints the plan, mutates nothing) unless BOTH are true:
+#   - the MERGE_QUEUE_TOKEN secret is set (a token that can trigger workflows), and
+#   - the MERGE_QUEUE_EXECUTE repository variable is "true" (or a manual dispatch sets
+#     the execute input).
+# With no token the job is inert and just prints a notice. This lets you observe the
+# plan on real traffic before enabling merges.
+
+on:
+  pull_request:
+    types: [labeled]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      execute:
+        description: "Perform merges (default false = plan only)"
+        type: boolean
+        default: false
+
+# Single concurrency group so at most one processor runs for the whole repo, and a
+# running land is never interrupted mid-flight.
+concurrency:
+  group: merge-queue
+  cancel-in-progress: false
+
+# The default GITHUB_TOKEN is read-only here. All writes use MERGE_QUEUE_TOKEN below,
+# which is in scope ONLY in this job (the ordinary CI workflow that runs PR code does
+# not carry it). This is NOT pull_request_target, so PR head content never runs with it.
+permissions:
+  contents: read
+
+jobs:
+  queue:
+    # On the labeled trigger, only react to the queue label; push/schedule/dispatch always run.
+    if: >
+      github.event_name != 'pull_request' ||
+      github.event.label.name == 'queue:ready'
+    runs-on: ubuntu-latest
+    env:
+      BASE: main
+      CHECK: ci
+      LABEL: "queue:ready"
+      # Must be a token that CAN trigger workflows (a GitHub App installation token,
+      # preferred, or a PAT) with contents:write + pull-requests:write. The stock
+      # GITHUB_TOKEN does NOT trigger downstream workflows, so the combined-state CI
+      # would never start. Empty until the secret is configured.
+      GH_TOKEN: ${{ secrets.MERGE_QUEUE_TOKEN }}
+      HAS_TOKEN: ${{ secrets.MERGE_QUEUE_TOKEN != '' }}
+      # Plan unless deliberately enabled. Only "--execute" when the repo variable is set
+      # or a manual run asks for it; otherwise empty (plan mode, no mutations).
+      EXECUTE: ${{ (vars.MERGE_QUEUE_EXECUTE == 'true' || (github.event_name == 'workflow_dispatch' && inputs.execute)) && '--execute' || '' }}
+    steps:
+      # MUST#1 (security boundary): check out the TRUSTED BASE ref EXPLICITLY. On a
+      # pull_request (labeled) event the DEFAULT checkout ref is the PR MERGE ref, which is
+      # PR-controlled code; we never build or run that while the queue token is in scope.
+      # Pinning ref to the base branch on EVERY trigger keeps only base-committed processor
+      # code running with the token. PR code is exercised solely by the ordinary ci.yml,
+      # which does not hold this token.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+          cache: false
+
+      - name: Merge queue inactive (no token)
+        if: ${{ env.HAS_TOKEN != 'true' }}
+        run: echo "MERGE_QUEUE_TOKEN is not set; the merge queue is inactive. See docs/merge-queue.md."
+
+      - name: Process the merge queue
+        if: ${{ env.HAS_TOKEN == 'true' }}
+        run: |
+          gh auth setup-git
+          go run ./cmd/mergequeue \
+            --base "$BASE" \
+            --check "$CHECK" \
+            --label "$LABEL" \
+            --timeout 45m \
+            $EXECUTE
