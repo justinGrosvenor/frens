@@ -1,28 +1,25 @@
 #!/usr/bin/env sh
 # Install frens to ~/.local/bin (override with PREFIX=/somewhere).
 #
-# Atomic on purpose: build, then mv the new binary into place (a fresh inode)
-# instead of cp-ing over the existing one. A plain `cp` over the installed path
-# while running `frens hub-drain` processes still hold that inode invalidates
-# the Mach-O signature cache on macOS, and the kernel then SIGKILLs every new
-# exec ("Killed: 9"). mv + ad-hoc re-sign avoids that entirely.
+# Stage on the destination filesystem so active hub drains can keep using
+# the old inode while new processes open the signed replacement.
 set -eu
 
 PREFIX="${PREFIX:-$HOME/.local/bin}"
-DIR="$(cd "$(dirname "$0")" && pwd)"
 
 command -v go >/dev/null 2>&1 || { echo "install.sh: go is required" >&2; exit 1; }
 
 mkdir -p "$PREFIX"
-go build -o "$DIR/frens" "$DIR"
-cp "$DIR/frens" "$PREFIX/frens.new"
-chmod +x "$PREFIX/frens.new"
-mv -f "$PREFIX/frens.new" "$PREFIX/frens"
+PREFIX=$(CDPATH= cd "$PREFIX" && pwd)
+stage=$(mktemp -d "$PREFIX/.frens.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+GOBIN="$stage" go install github.com/justinGrosvenor/frens@latest
 
 # Fresh inode needs its own ad-hoc signature on macOS.
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --sign - "$PREFIX/frens" >/dev/null 2>&1 || true
+  codesign --force --sign - "$stage/frens" >/dev/null
 fi
+mv -f "$stage/frens" "$PREFIX/frens"
 
 echo "installed frens -> $PREFIX/frens"
 "$PREFIX/frens" -h

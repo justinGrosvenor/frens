@@ -628,7 +628,7 @@ var usage = map[string]string{
 	"put":     "frens put [file] [--run ID]   (reads stdin when no file given)",
 	"get":     "frens get <mem:id|id> [--run ID]",
 	"log":     "frens log [--tail N] [--run ID]",
-	"channel": "frens channel [--run ID]   (coloured channel view; dev-console)",
+	"channel": "frens channel [--tail N] [--run ID]   (coloured channel view; dev-console)",
 	"roster":  "frens roster [--run ID]",
 	"cleanup": "frens cleanup [--force] [--run ID]   (remove the run's fren worktrees; --force discards dirty + deletes branches)",
 	"end":     "frens end [--run ID]",

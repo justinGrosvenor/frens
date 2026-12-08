@@ -18,15 +18,18 @@ decomposes the goal, staffs the slices, and coordinates — it does not build.
 
 ## Install
 
+Use Go 1.23 or later. If the repository is private, authenticate Git to
+GitHub and include `github.com/justinGrosvenor/frens` in `GOPRIVATE`.
+
 ```sh
-./install.sh                # build + install to ~/.local/bin (atomic, re-signed)
-# by hand (go 1.23+):  go build -o frens . && mv frens ~/.local/bin/
+go install github.com/justinGrosvenor/frens@latest
 ```
 
-Install with `mv`, never `cp` over an existing `~/.local/bin/frens`: a running
-`frens hub-drain` holds that file open, and overwriting it in place invalidates
-the Mach-O signature cache on macOS, so every new `frens` dies with "Killed: 9".
-`install.sh` does the atomic swap and ad-hoc re-sign for you.
+Add Go's binary directory to your PATH (`GOBIN`, or `$(go env GOPATH)/bin`
+by default). The repository's `./install.sh` also fetches `@latest` and
+installs it into `~/.local/bin`. Set `PREFIX` to choose another directory.
+The script stages the binary, ad-hoc signs it on macOS, and atomically
+replaces the executable so running hubs can finish using their original copy.
 
 Requires the [`rex`](https://www.superlogical.com/rex) CLI on PATH. No other dependencies —
 pure Go stdlib.
