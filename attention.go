@@ -93,7 +93,7 @@ func cmdInbox(args []string) {
 
 // cmdWait blocks until a NEW channel line matches one of --for's kinds, prints it,
 // and returns — the PM's poll-the-log loop as an awaitable event. --for is a
-// comma list of done|lead|blocked|any (default done,lead,blocked); --timeout is
+// comma list of done|lead|blocked|gated|any (default done,lead,blocked); --timeout is
 // seconds (default 300). On timeout it prints a note and exits 3 so a caller can
 // tell a timeout from a hit.
 func cmdWait(args []string) {
@@ -151,6 +151,13 @@ func waitMatch(kinds []string, line string) bool {
 			}
 		case "blocked":
 			if strings.Contains(line, "is blocked") {
+				return true
+			}
+		case "gated":
+			// A gate surfaces two ways: the roster line "<role> is gated:<name>"
+			// and the ping "...is blocked at gate <name>...". Match either, so
+			// `--for gated` is a first-class synonym (the ping also matches "blocked").
+			if strings.Contains(line, "gated:") || strings.Contains(line, "at gate ") {
 				return true
 			}
 		}

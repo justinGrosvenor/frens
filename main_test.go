@@ -792,6 +792,11 @@ func TestWaitMatch(t *testing.T) {
 		{[]string{"done", "lead", "blocked"}, "qa → lead: ping", true},
 		{[]string{"done", "lead", "blocked"}, "qa noted schema: v3", false},
 		{[]string{"any"}, "literally anything", true},
+		{[]string{"gated"}, "probe is gated:schema-check", true},
+		{[]string{"gated"}, `probe is blocked at gate "schema-check" — awaiting PM sign-off`, true},
+		{[]string{"gated"}, "probe is working", false},
+		{[]string{"gated"}, "qa noted the gate design", false},
+		{[]string{"blocked", "gated"}, "probe is gated:schema-check", true},
 	}
 	for _, tc := range cases {
 		if got := waitMatch(tc.kinds, tc.line); got != tc.want {

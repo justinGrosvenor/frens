@@ -622,7 +622,7 @@ var usage = map[string]string{
 	"blocked": "frens blocked [why...] [--run ID]   (raise your hand: set status to blocked + notify lead)",
 	"working": "frens working [--run ID]   (clear a blocked status back to working)",
 	"inbox":   "frens inbox [--who ROLE] [--peek] [--run ID]   (your unread escalations/dones/blockers; default lead)",
-	"wait":    "frens wait [--for done,lead,blocked|any] [--timeout SEC] [--run ID]   (block until a matching event)",
+	"wait":    "frens wait [--for done,lead,blocked,gated|any] [--timeout SEC] [--run ID]   (block until a matching event)",
 	"gate":    "frens gate <name> [--schema|--rebuild] [--timeout SEC] [--run ID]   (pause at a checkpoint until the PM releases you)",
 	"release": "frens release <role> [name] [--run ID]   (PM: clear a fren's gate so it proceeds)",
 	"rebuild": "frens rebuild <role> <directive...> [--run ID]   (PM: send a rebuild-from-here directive to a gated fren)",
