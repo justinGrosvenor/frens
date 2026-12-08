@@ -644,6 +644,7 @@ var order = []string{"fork", "init", "add", "say", "done", "blocked", "working",
 
 func printAllUsage() {
 	fmt.Println("frens — agent teams for Rex")
+	fmt.Println("  frens --version")
 	for _, c := range order {
 		fmt.Printf("  %s\n", usage[c])
 	}
@@ -682,6 +683,8 @@ func main() {
 	}
 
 	switch sub {
+	case "--version":
+		fmt.Println("frens", buildVersion())
 	case "fork":
 		cmdFork(args)
 	case "init":
