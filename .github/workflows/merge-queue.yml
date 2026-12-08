@@ -79,13 +79,13 @@ jobs:
       # code nor a PR-controlled workflow definition runs while the queue token is in scope.
       # Gated on HAS_TOKEN so an unarmed repo's scheduled ticks early-exit to the inactive
       # notice below without a checkout or a Go toolchain install (the armed path is unchanged).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: ${{ env.HAS_TOKEN == 'true' }}
         with:
           ref: ${{ env.BASE }}
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         if: ${{ env.HAS_TOKEN == 'true' }}
         with:
           go-version: "1.27"
