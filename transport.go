@@ -183,7 +183,7 @@ func loadConfirmDelay() time.Duration {
 // falls back to a single best-effort Enter.
 func submitConfirmable(harness string) bool {
 	switch harness {
-	case "claude", "cc", "codex", "opencode":
+	case "claude", "cc", "codex", "agy", "opencode":
 		return true
 	default:
 		return false

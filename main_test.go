@@ -201,6 +201,9 @@ func TestLaunchArgv(t *testing.T) {
 		{"cc", "manual", "", []string{"claude", "BRIEF"}, false},
 		{"codex", "auto", "", []string{"codex", "-c", "shell_environment_policy.inherit=all", "--ask-for-approval", "never", "--sandbox", "danger-full-access", "BRIEF"}, false},
 		{"codex", "manual", "", []string{"codex", "-c", "shell_environment_policy.inherit=all", "BRIEF"}, false},
+		{"agy", "auto", "", []string{"agy", "--dangerously-skip-permissions", "--prompt-interactive", "BRIEF"}, false},
+		{"agy", "manual", "", []string{"agy", "--prompt-interactive", "BRIEF"}, false},
+		{"agy", "auto", "test-model", []string{"agy", "--dangerously-skip-permissions", "--model", "test-model", "--prompt-interactive", "BRIEF"}, false},
 		{"opencode", "auto", "", []string{"opencode", "run", "--auto", "BRIEF"}, false},
 		{"opencode", "manual", "", []string{"opencode", "--prompt", "BRIEF"}, false},
 		{"sh", "auto", "", []string{"bash"}, false},
@@ -756,7 +759,7 @@ func TestSubmitDelay(t *testing.T) {
 	base := 150 * time.Millisecond
 	// Non-codex harnesses always get the base delay, whatever the length — they
 	// ingest a pasted line fast enough that scaling is unneeded.
-	for _, h := range []string{"cc", "claude", "opencode", "sh", ""} {
+	for _, h := range []string{"cc", "claude", "agy", "opencode", "sh", ""} {
 		if got := submitDelay(h, 5000, base); got != base {
 			t.Errorf("submitDelay(%q, 5000, base) = %v, want base %v", h, got, base)
 		}
@@ -793,7 +796,7 @@ func TestSplitDirFor(t *testing.T) {
 }
 
 func TestSubmitConfirmable(t *testing.T) {
-	for _, h := range []string{"claude", "cc", "codex", "opencode"} {
+	for _, h := range []string{"claude", "cc", "codex", "agy", "opencode"} {
 		if !submitConfirmable(h) {
 			t.Errorf("submitConfirmable(%q) = false, want true", h)
 		}
