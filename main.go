@@ -698,9 +698,10 @@ var usage = map[string]string{
 	"end":     "frens end [--run ID] [--force]   (collect final acks, then close the team tab; --force closes with acks still pending)",
 	"rm":      "frens rm <run-id>",
 	"runs":    "frens runs",
+	"ostra":   "frens ostra <tasks|watch|steer|takeover|mem> ...   (talk to an external agent control plane; needs OSTRA_CORE_URL)",
 }
 
-var order = []string{"fork", "init", "add", "say", "done", "blocked", "working", "note", "recall", "put", "get", "log", "channel", "roster", "inbox", "wait", "gate", "release", "rebuild", "cleanup", "end", "rm", "runs"}
+var order = []string{"fork", "init", "add", "say", "done", "blocked", "working", "note", "recall", "put", "get", "log", "channel", "roster", "inbox", "wait", "gate", "release", "rebuild", "cleanup", "end", "rm", "runs", "ostra"}
 
 func printAllUsage() {
 	fmt.Println("frens — agent teams for Rex")
@@ -791,6 +792,8 @@ func main() {
 		cmdRm(args)
 	case "runs":
 		cmdRuns(args)
+	case "ostra":
+		cmdOstra(args)
 	case "hub-drain":
 		cmdHubDrain(args)
 	default:
