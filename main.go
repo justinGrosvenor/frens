@@ -14,7 +14,7 @@
 //
 //	fork <left|right|up|down> [prompt]   fork THIS session into a new pane
 //	init "<goal>" [--name N] [--cwd D]   open a team tab (Channel + hub panes)
-//	add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief T] ...
+//	add <role> [--harness cc|claude|codex|agy|opencode|sh] [--approvals auto|manual] [--brief T] ...
 //	say <role|all|lead> "<msg>" [--from W] [--run ID]
 //	done "<summary>" [--run ID]
 //	note <key> <value...> [--run ID]     record a shared team note (hub-owned)
@@ -677,7 +677,7 @@ func cmdGet(args []string) {
 var usage = map[string]string{
 	"fork":    "frens fork <left|right|up|down> [prompt...]",
 	"init":    "frens init \"<goal>\" [--name NAME] [--cwd DIR]",
-	"add":     "frens add <role> [--harness cc|claude|codex|opencode|sh] [--approvals auto|manual] [--brief TEXT] [--worktree] [--cwd DIR] [--split left|right|up|down] [--ratio N] [--account ID] [--model ID] [--host HOST] [--run ID]",
+	"add":     "frens add <role> [--harness cc|claude|codex|agy|opencode|sh] [--approvals auto|manual] [--brief TEXT] [--worktree] [--cwd DIR] [--split left|right|up|down] [--ratio N] [--account ID] [--model ID] [--host HOST] [--run ID]",
 	"say":     "frens say <role|all|lead> <message...> [--from WHO] [--run ID]   (quote the message)",
 	"done":    "frens done <summary...> [--run ID]",
 	"blocked": "frens blocked [why...] [--run ID]   (raise your hand: set status to blocked + notify lead)",

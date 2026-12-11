@@ -119,11 +119,18 @@ searches its window independently. For unread reports, use `frens inbox`.
 
 ### Choose a harness and working directory
 
-`frens add` can launch Claude Code (`cc`), Codex (`codex`), OpenCode
-(`opencode`), or Bash (`sh`). The quickstart uses `--approvals manual` to
+`frens add` can launch Claude Code (`cc`), Codex (`codex`), Antigravity
+(`agy`), OpenCode (`opencode`), or Bash (`sh`). Use `--approvals manual` to
 keep the harness's normal command approval behavior. The default is
-`--approvals auto` for unattended work. Claude Code skips permission prompts
-in that mode, and Codex runs with full filesystem access and approvals disabled.
+`--approvals auto` for unattended work. Claude Code and Antigravity skip
+permission prompts in that mode, and Codex runs with full filesystem access
+and approvals disabled.
+
+For Antigravity, check `agy login --status` on the destination host, then run
+`frens add reader --harness agy --brief "Review the parser"`. The session
+stays open for follow-up messages. Use `agy models` to choose a `--model` ID.
+The harness uses the active login and supports neither `--account` nor
+`frens fork`.
 
 By default, teammates share the run's working directory. For a local writer,
 `--worktree` creates branch `frens/<role>` from the checkout's current HEAD

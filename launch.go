@@ -55,6 +55,8 @@ func cmdFork(args []string) {
 		switch p.Foreground.Argv0 {
 		case "codex":
 			agent, cmd, how = "codex", []string{"codex", "fork", "--last"}, "most recent in cwd (--last)"
+		case "agy":
+			die("agy can resume a conversation but cannot fork it")
 		case "claude":
 			agent, cmd, how = "claude", []string{"claude", "--continue", "--fork-session"}, "most recent in cwd (--continue)"
 		default:
@@ -178,6 +180,11 @@ func launchArgv(harness, approvals, brief, model string) ([]string, error) {
 			// --dangerously-skip-permissions for an unattended, trusted fren.
 			a = append(a, "--ask-for-approval", "never", "--sandbox", "danger-full-access")
 		}
+	case "agy":
+		a = []string{"agy"}
+		if approvals == "auto" {
+			a = append(a, "--dangerously-skip-permissions")
+		}
 	case "opencode":
 		// Verified against opencode 1.19.6. Needs provider creds (`opencode auth`)
 		// configured to actually run. auto: the non-interactive agent loop with
@@ -190,10 +197,14 @@ func launchArgv(harness, approvals, brief, model string) ([]string, error) {
 	case "sh":
 		return []string{"bash"}, nil
 	default:
-		return nil, fmt.Errorf("unknown harness %q (cc|claude|codex|opencode|sh)", harness)
+		return nil, fmt.Errorf("unknown harness %q (cc|claude|codex|agy|opencode|sh)", harness)
 	}
 	if model != "" {
 		a = append(a, "--model", model)
+	}
+	if harness == "agy" {
+		// --prompt is one-shot. Keep the composer open for subsequent frens say turns.
+		a = append(a, "--prompt-interactive")
 	}
 	return append(a, brief), nil
 }
@@ -353,6 +364,9 @@ func cmdAdd(args []string) {
 	harness := fl["harness"]
 	if harness == "" {
 		harness = "cc"
+	}
+	if harness == "agy" && fl["account"] != "" {
+		die("agy does not support --account; use agy login on the destination host")
 	}
 	approvals := fl["approvals"]
 	if approvals == "" {
