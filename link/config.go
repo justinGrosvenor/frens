@@ -2,22 +2,25 @@ package link
 
 import (
 	"errors"
+	"fmt"
 	"os"
 )
 
-// Config selects and configures a control plane. An empty CoreURL means "not
-// configured", which selects the null binding, so frens standalone needs no setup.
+// Config selects and configures a control plane. With no Backend and no CoreURL it
+// selects the null binding, so frens standalone needs no setup.
 //
 // Token is a secret: it is read from the environment in the lead's own process and
 // must never be framed into a fren's pane or logged. Keep names, not values, in any
 // diagnostic output.
 type Config struct {
+	Backend string // FRENS_LINK: "local" selects the local reference adapter; "" or "ostra" use CoreURL
 	CoreURL string // OSTRA_CORE_URL, e.g. http://localhost:8787
 	Token   string // OSTRA_TOKEN (secret)
 }
 
 // Env var names for the link configuration.
 const (
+	EnvBackend = "FRENS_LINK"
 	EnvCoreURL = "OSTRA_CORE_URL"
 	EnvToken   = "OSTRA_TOKEN"
 )
@@ -25,6 +28,7 @@ const (
 // FromEnv reads the link configuration from the environment.
 func FromEnv() Config {
 	return Config{
+		Backend: os.Getenv(EnvBackend),
 		CoreURL: os.Getenv(EnvCoreURL),
 		Token:   os.Getenv(EnvToken),
 	}
@@ -38,13 +42,22 @@ func FromEnv() Config {
 var ErrAdapterNotWired = errors.New(
 	EnvCoreURL + " is set, but no control-plane adapter is wired yet (ostra adapter lands in M1)")
 
-// Select returns the control plane for c. With no CoreURL it returns the null
-// binding (frens standalone). With a CoreURL it will return the ostra adapter once
-// M1 lands; until then it reports ErrAdapterNotWired honestly rather than pretending
-// to connect. The signature is the single seam M1 fills in: callers never change.
+// Select returns the control plane for c. FRENS_LINK=local selects the local
+// reference adapter (a working shared brain, no fleet). Otherwise an empty CoreURL
+// returns the null binding (frens standalone), and a set CoreURL will return the
+// ostra adapter once M1 lands; until then it reports ErrAdapterNotWired honestly
+// rather than pretending to connect. This is the single seam M1 fills in: callers
+// never change.
 func Select(c Config) (ControlPlane, error) {
-	if c.CoreURL == "" {
-		return Null(), nil
+	switch c.Backend {
+	case LocalName:
+		return Local()
+	case "", "ostra":
+		if c.CoreURL == "" {
+			return Null(), nil
+		}
+		return nil, ErrAdapterNotWired
+	default:
+		return nil, fmt.Errorf("unknown %s=%q (want %q or \"ostra\")", EnvBackend, c.Backend, LocalName)
 	}
-	return nil, ErrAdapterNotWired
 }

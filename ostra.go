@@ -191,5 +191,9 @@ func reportLinkErr(what string, err error) {
 			what, link.EnvCoreURL)
 		return
 	}
+	if errors.Is(err, link.ErrNoFleet) {
+		fmt.Printf("%s: %v\n", what, err)
+		return
+	}
 	die("%s: %v", what, err)
 }
